@@ -469,6 +469,11 @@ func (e *CLIExecutor) handleEvent(
 		}
 
 		e.emitStructuredFallback(st, ec, sink, emit)
+
+		if !sink.Finalize() {
+			return false
+		}
+
 		e.complete(ec, taskID, emit)
 		return false
 	case agent.EventThinking, agent.EventToolCall, agent.EventToolResult, agent.EventUsage:
@@ -665,6 +670,11 @@ func (e *CLIExecutor) finish(
 	}
 
 	e.emitStructuredFallback(st, ec, sink, emit)
+
+	if !sink.Finalize() {
+		return
+	}
+
 	e.breaker.Success()
 	emit(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateCompleted, nil))
 }

@@ -58,6 +58,29 @@ func (s *textSink) Flush() bool {
 	return s.emit(s.event(text))
 }
 
+// Finalize replaces the artifact with a single part holding every text written,
+// flagged as the last chunk. Streaming clients have already rendered the flushed
+// fragments; a client reading the finished task sees one part instead of one per
+// flush, which matters because parts are separate content blocks that a client
+// joins with a newline rather than concatenating. It returns false when the
+// consumer is gone.
+func (s *textSink) Finalize() bool {
+	if s.artifactID == "" {
+		return true
+	}
+
+	text := s.all.String()
+	if text == "" {
+		return true
+	}
+
+	evt := a2a.NewArtifactUpdateEvent(s.ec, s.artifactID, a2a.NewTextPart(text))
+	evt.Append = false
+	evt.LastChunk = true
+
+	return s.emit(evt)
+}
+
 // event builds the artifact event for this chunk, starting a new artifact on
 // the first flush and appending to it thereafter.
 func (s *textSink) event(text string) a2a.Event {
