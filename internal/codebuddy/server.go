@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,10 @@ import (
 
 // serverStartTimeout bounds how long to wait for a spawned server to listen.
 const serverStartTimeout = 30 * time.Second
+
+// healthTimeout bounds the liveness probe made before a task reuses the cached
+// endpoint.
+const healthTimeout = 3 * time.Second
 
 // csrfHeader is codebuddy's CSRF guard, required on every /api/v1 request.
 const csrfHeader = "X-CodeBuddy-Request"
@@ -108,7 +113,7 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 		return nil, err
 	}
 
-	base, err := l.endpoint.URL(ctx, l.cfg.BaseURL, l.spawn)
+	base, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
 	if err != nil {
 		l.turns.Release()
 
@@ -136,7 +141,81 @@ func (l *Launcher) spawn(ctx context.Context) (string, error) {
 		Env:  l.cfg.Env,
 	}
 
+	// Drop any earlier instance first: the probe rejected it, so it must not
+	// keep the runner's single slot or the port. Kill is a no-op when nothing is
+	// running.
+	l.runner.Kill(l.cfg.Name + ":server")
+
 	return agent.SpawnServer(ctx, l.lifecycle, l.runner, l.cfg.Name+":server", inv, serverStartTimeout)
+}
+
+// alive reports whether the server behind base still answers. A spawned server
+// that died or wedged is replaced instead of failing every later task until
+// Harbor restarts; a configured BaseURL is never replaced, because Harbor does
+// not own that process.
+func (l *Launcher) alive(ctx context.Context, base string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+"/api/v1/health", nil)
+	if err != nil {
+		return false
+	}
+
+	req.Header.Set(csrfHeader, "1")
+
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	var health struct {
+		Data struct {
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<12)).Decode(&health) != nil {
+		return false
+	}
+
+	return health.Data.Status == "ok"
+}
+
+// runTimeoutSlack keeps codebuddy's own run timer behind Harbor's. Both sides
+// bound the same turn, and Harbor must be the one that fires: its deadline ends
+// in an A2A timeout, while codebuddy's reaches Harbor as an error message on the
+// stream. The slack is the room Harbor needs to notice its deadline first.
+const runTimeoutSlack = 30 * time.Second
+
+// runTimeoutHeader overrides codebuddy's per-run timeout, which defaults to 30
+// minutes. Without it a task configured for longer than that is cut off by the
+// CLI, and a task configured for no limit is still cut off.
+const runTimeoutHeader = "x-codebuddy-run-timeout"
+
+// runTimeoutMS returns the run timeout to send codebuddy, in milliseconds.
+//
+// The value is Harbor's remaining budget plus a little slack, so codebuddy's
+// timer never precedes Harbor's. A turn with no deadline sends 0, which disables
+// codebuddy's timer: Harbor has no limit there, so the CLI must not impose one.
+func runTimeoutMS(ctx context.Context) int64 {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		// The budget is already spent. Still send a deadline rather than 0: 0
+		// means "no limit" to codebuddy, which is the opposite of what is meant.
+		return 1
+	}
+
+	return (remaining + runTimeoutSlack).Milliseconds()
 }
 
 // startRun initiates an asynchronous agent run and returns its id.
@@ -158,7 +237,10 @@ func (l *Launcher) startRun(ctx context.Context, base, conversationID, prompt st
 		} `json:"data"`
 	}
 
-	if err := l.post(ctx, base+"/api/v1/runs", body, &out); err != nil {
+	header := http.Header{}
+	header.Set(runTimeoutHeader, strconv.FormatInt(runTimeoutMS(ctx), 10))
+
+	if err := l.post(ctx, base+"/api/v1/runs", header, body, &out); err != nil {
 		return "", err
 	}
 
@@ -173,12 +255,20 @@ func (l *Launcher) startRun(ctx context.Context, base, conversationID, prompt st
 func (l *Launcher) cancelRun(base, runID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = l.post(ctx, base+"/api/v1/runs/"+runID+"/cancel", map[string]any{}, nil)
+	_ = l.post(ctx, base+"/api/v1/runs/"+runID+"/cancel", nil, map[string]any{}, nil)
 }
 
-// post sends a JSON request with the required CSRF header.
-func (l *Launcher) post(ctx context.Context, url string, body, out any) error {
+// post sends a JSON request with the required CSRF header plus any extra headers
+// the call needs.
+func (l *Launcher) post(ctx context.Context, url string, extra http.Header, body, out any) error {
 	header := http.Header{csrfHeader: {"1"}}
+
+	for k, vs := range extra {
+		for _, v := range vs {
+			header.Add(k, v)
+		}
+	}
+
 	return agent.PostJSON(ctx, l.client, url, "codebuddy server", header, body, out)
 }
 
@@ -429,6 +519,48 @@ func (s *serverSession) handleEvent(event, data string) (sawText, done bool, err
 	}
 
 	return false, false, nil
+}
+
+// Healthy returns a liveness probe for codebuddy's server: it reports whether
+// the process behind base still answers. /api/v1/health is the server's own
+// statement that it is up, and it needs only the CSRF header, so it works before
+// any run or session exists.
+func Healthy(headers http.Header) func(context.Context, string) bool {
+	client := &http.Client{}
+
+	return func(ctx context.Context, base string) bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/health", nil)
+		if err != nil {
+			return false
+		}
+
+		for k, vs := range headers {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+
+		var out struct {
+			Data struct {
+				Status string `json:"status"`
+			} `json:"data"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 1<<12)).Decode(&out) != nil {
+			return false
+		}
+
+		return out.Data.Status == "ok"
+	}
 }
 
 // ACPBusy returns a liveness probe for codebuddy's ACP-over-HTTP transport: it

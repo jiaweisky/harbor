@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,5 +223,40 @@ func TestHTTPLauncherCapabilities(t *testing.T) {
 	caps := ln.Capabilities()
 	if !caps.InputRequiredResume || caps.Streaming != agent.StreamToken || !caps.ToolTrace {
 		t.Fatalf("unexpected capabilities: %+v", caps)
+	}
+}
+
+// TestHTTPLauncherNeverRespawnsConfiguredServer verifies the ACP liveness hook
+// cannot replace an endpoint Harbor does not own. A configured BaseURL points at
+// a process Harbor did not spawn, so even a probe that rejects it must leave the
+// URL alone and must not be consulted.
+func TestHTTPLauncherNeverRespawnsConfiguredServer(t *testing.T) {
+	srv := fakeACPServer(t)
+	defer srv.Close()
+
+	var probes atomic.Int32
+
+	ln := acp.NewHTTPLauncher(acp.HTTPConfig{
+		Name: "fake", BaseURL: srv.URL,
+		Healthy: func(context.Context, string) bool {
+			probes.Add(1)
+
+			return false
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	for range sess.Events() {
+	}
+
+	if probes.Load() != 0 {
+		t.Fatalf("probes = %d, want 0: a configured server is never probed or replaced", probes.Load())
 	}
 }

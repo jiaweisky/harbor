@@ -87,7 +87,9 @@ func buildCodebuddy(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error)
 			// ACP-over-HTTP runs over codebuddy's server, so its status API can
 			// report whether the turn is still progressing.
 			if filepath.Base(ac.Binary) == "codebuddy" {
-				cfg.Busy = codebuddy.ACPBusy(http.Header{"X-CodeBuddy-Request": {"1"}})
+				headers := http.Header{"X-CodeBuddy-Request": {"1"}}
+				cfg.Busy = codebuddy.ACPBusy(headers)
+				cfg.Healthy = codebuddy.Healthy(headers)
 			}
 
 			return acp.NewHTTPLauncher(cfg), nil

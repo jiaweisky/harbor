@@ -50,7 +50,16 @@ type HTTPConfig struct {
 	// adapter knows its shape; nil means the turn's liveness cannot be checked
 	// and the executor falls back to its idle policy.
 	Busy func(ctx context.Context, base, sessionID string) (bool, bool)
+	// Healthy reports whether the server behind base still answers. It is what
+	// keeps a dead server from poisoning every later task: without it the cached
+	// endpoint is trusted forever. Only the CLI's adapter knows the health
+	// path; nil means the cached endpoint is reused as-is.
+	Healthy func(ctx context.Context, base string) bool
 }
+
+// healthTimeout bounds the liveness probe made before a task reuses the cached
+// endpoint.
+const healthTimeout = 3 * time.Second
 
 // HTTPLauncher drives a CLI's ACP-over-HTTP endpoint. Unlike the stdio launcher
 // it does not stop the CLI per task: the server is spawned once and reused,
@@ -99,7 +108,7 @@ func (l *HTTPLauncher) Start(ctx context.Context, req *agent.Request) (agent.Ses
 		return nil, err
 	}
 
-	raw, err := l.endpoint.URL(ctx, l.cfg.BaseURL, l.spawn)
+	raw, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
 	if err != nil {
 		l.turns.Release()
 
@@ -211,6 +220,21 @@ func (l *HTTPLauncher) establish(ctx context.Context, base, connID string, req *
 	return s, nil
 }
 
+// alive reports whether the server behind base still answers, so a server that
+// died or wedged is replaced instead of failing every later task until Harbor
+// restarts. Without a configured probe there is nothing to ask, and the cached
+// endpoint is trusted as before.
+func (l *HTTPLauncher) alive(ctx context.Context, base string) bool {
+	if l.cfg.Healthy == nil {
+		return true
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+
+	return l.cfg.Healthy(probeCtx, base)
+}
+
 // spawn starts the CLI's HTTP server and returns its base URL.
 func (l *HTTPLauncher) spawn(ctx context.Context) (string, error) {
 	inv := &agent.Invocation{
@@ -218,6 +242,11 @@ func (l *HTTPLauncher) spawn(ctx context.Context) (string, error) {
 		Args: append([]string(nil), l.cfg.Args...),
 		Env:  append([]string(nil), l.cfg.Env...),
 	}
+
+	// Drop any earlier instance first: the probe rejected it, so it must not
+	// keep the runner's single slot or the port. Kill is a no-op when nothing is
+	// running.
+	l.runner.Kill(l.cfg.Name + ":server")
 
 	return agent.SpawnServer(ctx, l.cfg.Lifecycle, l.runner, l.cfg.Name+":server", inv, serveStartTimeout)
 }
