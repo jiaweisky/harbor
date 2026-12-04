@@ -219,9 +219,28 @@ type session struct {
 	cancelPrompt context.CancelFunc
 	mu           sync.Mutex
 	permIDs      []json.RawMessage // permission requests awaiting an answer, oldest first
+
+	// busy probes the backend for the turn's liveness, when the transport can.
+	// ACP-over-HTTP servers expose a status API; the stdio transport has no
+	// out-of-band channel to ask, so its probe is nil.
+	busy func(ctx context.Context) (bool, bool)
 }
 
 func (s *session) Events() <-chan agent.Event { return s.events }
+
+// Busy reports whether the turn is still progressing, when the transport can
+// ask. It answers known=false for transports without a status API.
+func (s *session) Busy(ctx context.Context) (bool, bool) {
+	s.mu.Lock()
+	busy := s.busy
+	s.mu.Unlock()
+
+	if busy == nil {
+		return false, false
+	}
+
+	return busy(ctx)
+}
 
 // Send answers the oldest pending permission request. The answer is an ACP
 // permission option id; an empty answer cancels the request.

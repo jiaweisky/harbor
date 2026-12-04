@@ -184,8 +184,51 @@ func TestPumpFailsIdleTurnWhenBackendNotBusy(t *testing.T) {
 	}
 }
 
-// TestPumpFailsIdleTurnWithoutProbe verifies backends that cannot report activity
-// keep the plain idle policy.
+// TestPumpKeepsTurnAliveWhenProbeCannotAnswer verifies an unanswerable probe is
+// not treated as a stall. A status API scoped to one session cannot describe two
+// concurrent turns; failing on that killed healthy work.
+func TestPumpKeepsTurnAliveWhenProbeCannotAnswer(t *testing.T) {
+	live := agent.NewLiveSessions()
+	e := &CLIExecutor{idleTimeout: 40 * time.Millisecond, live: live, metrics: &agentMetrics{}}
+	st := &taskState{ctx: context.Background()}
+
+	base := newFakeSession()
+	base.events = make(chan agent.Event, 4)
+
+	sess := &busySession{fakeSession: base, known: false}
+	live.Put("t1", sess)
+
+	ec := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}
+
+	var mu sync.Mutex
+	var failed bool
+	yield := func(ev a2a.Event, _ error) bool {
+		if su, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && su.Status.State == a2a.TaskStateFailed {
+			mu.Lock()
+			failed = true
+			mu.Unlock()
+		}
+
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() { e.pump(st, ec, "t1", sess, yield); close(done) }()
+
+	time.Sleep(150 * time.Millisecond)
+	close(base.events)
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if failed {
+		t.Fatal("an unanswerable probe must not fail the turn for idleness")
+	}
+}
+
+// TestPumpFailsIdleTurnWithoutProbe verifies backends with no probe at all keep
+// the plain idle policy: they never stream progress they could report.
 func TestPumpFailsIdleTurnWithoutProbe(t *testing.T) {
 	live := agent.NewLiveSessions()
 	e := &CLIExecutor{idleTimeout: 40 * time.Millisecond, live: live, metrics: &agentMetrics{}}

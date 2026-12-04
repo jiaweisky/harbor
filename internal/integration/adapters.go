@@ -2,6 +2,7 @@ package integration
 
 import (
 	"net/http"
+	"path/filepath"
 
 	"github.com/jiaweisky/harbor/internal/acp"
 	"github.com/jiaweisky/harbor/internal/agent"
@@ -74,14 +75,22 @@ func buildCodebuddy(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error)
 				args = []string{"--acp", "--acp-transport", "streamable-http"}
 			}
 
-			return acp.NewHTTPLauncher(acp.HTTPConfig{
+			cfg := acp.HTTPConfig{
 				Name: ac.ID, Binary: ac.Binary, Args: args, BaseURL: ac.ServerURL,
 				Env:     envSlice(ac.Env),
 				Headers: http.Header{"X-CodeBuddy-Request": {"1"}},
 				Auth:    authenticator(ac), InheritEnv: opts.InheritEnv, CLIHome: opts.CLIHome,
 				Container: opts.Container, Runtime: opts.Runtime, VersionArgs: profileVersionArgs(ac),
 				VersionOverride: ac.CLIVersion, Lifecycle: opts.Ctx,
-			}), nil
+				MaxConcurrent: ac.Limits.MaxConcurrent,
+			}
+			// ACP-over-HTTP runs over codebuddy's server, so its status API can
+			// report whether the turn is still progressing.
+			if filepath.Base(ac.Binary) == "codebuddy" {
+				cfg.Busy = codebuddy.ACPBusy(http.Header{"X-CodeBuddy-Request": {"1"}})
+			}
+
+			return acp.NewHTTPLauncher(cfg), nil
 		}
 		return codebuddy.NewServerLauncher(opts.Ctx, codebuddy.Config{
 			Name: ac.ID, Binary: ac.Binary, BaseURL: ac.ServerURL,

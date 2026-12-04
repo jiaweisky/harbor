@@ -41,6 +41,15 @@ type HTTPConfig struct {
 	VersionArgs     []string
 	VersionOverride string
 	Lifecycle       context.Context
+	// MaxConcurrent caps simultaneous turns. The server process is reused, so
+	// the runner's process semaphore never applies and the limit has to be
+	// enforced per turn instead.
+	MaxConcurrent int
+	// Busy reports whether the backend still considers this turn in progress.
+	// ACP-over-HTTP servers expose their own status API, and only the CLI's
+	// adapter knows its shape; nil means the turn's liveness cannot be checked
+	// and the executor falls back to its idle policy.
+	Busy func(ctx context.Context, base, sessionID string) (bool, bool)
 }
 
 // HTTPLauncher drives a CLI's ACP-over-HTTP endpoint. Unlike the stdio launcher
@@ -51,6 +60,7 @@ type HTTPLauncher struct {
 	runner   *agent.Runner
 	endpoint agent.ServerEndpoint
 	client   *http.Client
+	turns    *agent.TurnLimiter
 }
 
 // NewHTTPLauncher builds an ACP-over-HTTP launcher.
@@ -63,6 +73,7 @@ func NewHTTPLauncher(cfg HTTPConfig) *HTTPLauncher {
 		cfg:    cfg,
 		runner: agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		client: &http.Client{},
+		turns:  agent.NewTurnLimiter(cfg.MaxConcurrent),
 	}
 }
 
@@ -84,18 +95,43 @@ func (l *HTTPLauncher) Probe(ctx context.Context) agent.Info {
 // Start opens an ACP connection and runs one turn against it. The connection
 // lives for the turn; the server process is reused across tasks.
 func (l *HTTPLauncher) Start(ctx context.Context, req *agent.Request) (agent.Session, error) {
+	if err := l.turns.Acquire(ctx); err != nil {
+		return nil, err
+	}
+
 	raw, err := l.endpoint.URL(ctx, l.cfg.BaseURL, l.spawn)
 	if err != nil {
+		l.turns.Release()
+
 		return nil, err
 	}
 
 	base := acpBase(raw)
 	connID, err := l.connect(ctx, base)
 	if err != nil {
+		l.turns.Release()
+
 		return nil, err
 	}
 
-	return l.establish(ctx, base, connID, req)
+	sess, err := l.establish(ctx, base, connID, req)
+	if err != nil {
+		l.turns.Release()
+
+		return nil, err
+	}
+
+	// Release the slot when the turn ends: kill tears the link down, closing the
+	// event channel, so releasing there avoids draining the stream the executor
+	// is reading.
+	var once sync.Once
+	stop := sess.kill
+	sess.kill = func() {
+		stop()
+		once.Do(l.turns.Release)
+	}
+
+	return sess, nil
 }
 
 // acpBase returns the server base URL from a reported or configured ACP
@@ -155,6 +191,17 @@ func (l *HTTPLauncher) establish(ctx context.Context, base, connID string, req *
 	if err != nil {
 		stop()
 		return nil, err
+	}
+
+	// Wire the liveness probe now that the session id is known: a long tool
+	// emits nothing on this stream, so the server's own status is the only way
+	// to tell a working turn from a wedged one.
+	if l.cfg.Busy != nil {
+		s.mu.Lock()
+		s.busy = func(ctx context.Context) (bool, bool) {
+			return l.cfg.Busy(ctx, base, sessionID)
+		}
+		s.mu.Unlock()
 	}
 
 	c.setEmit(func(e agent.Event) { ch <- e })

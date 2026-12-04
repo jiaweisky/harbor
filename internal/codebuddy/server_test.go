@@ -258,6 +258,47 @@ func TestServerLauncherProbesRunActivity(t *testing.T) {
 	}
 }
 
+// TestACPBusyProbesServerStatus verifies the ACP-over-HTTP liveness probe reads
+// the server's status object and refuses to answer for a different session.
+func TestACPBusyProbesServerStatus(t *testing.T) {
+	var busy atomic.Bool
+	busy.Store(true)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-CodeBuddy-Request") != "1" {
+			http.Error(w, "missing csrf header", http.StatusBadRequest)
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"busy": busy.Load(), "activeSessionId": "ses_a"},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	probe := codebuddy.ACPBusy(http.Header{"X-CodeBuddy-Request": {"1"}})
+	ctx := context.Background()
+
+	if got, known := probe(ctx, srv.URL, "ses_a"); !known || !got {
+		t.Fatalf("busy=%v known=%v, want true/true for the active session", got, known)
+	}
+
+	// A status naming another session says nothing about this one.
+	if _, known := probe(ctx, srv.URL, "ses_other"); known {
+		t.Fatal("a status for a different session must not be reported as known")
+	}
+
+	busy.Store(false)
+
+	if got, known := probe(ctx, srv.URL, "ses_a"); !known || got {
+		t.Fatalf("busy=%v known=%v, want false/true once the server is idle", got, known)
+	}
+}
+
 func TestServerLauncherStreamError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

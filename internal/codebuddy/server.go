@@ -385,6 +385,57 @@ func (s *serverSession) handleEvent(event, data string) (sawText, done bool, err
 	return false, false, nil
 }
 
+// ACPBusy returns a liveness probe for codebuddy's ACP-over-HTTP transport: it
+// reads the server's status object, which reports busy while a tool runs and
+// names the session it is serving. The transport's event stream is silent then,
+// so this is the only way to tell a working turn from a wedged one.
+//
+// A status for a different session is not evidence about this one, so it answers
+// known=false and the caller falls back to its idle policy.
+func ACPBusy(headers http.Header) func(context.Context, string, string) (bool, bool) {
+	client := &http.Client{}
+
+	return func(ctx context.Context, base, sessionID string) (bool, bool) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/status", nil)
+		if err != nil {
+			return false, false
+		}
+
+		for k, vs := range headers {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return false, false
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return false, false
+		}
+
+		var out struct {
+			Data struct {
+				Busy            bool   `json:"busy"`
+				ActiveSessionID string `json:"activeSessionId"`
+			} `json:"data"`
+		}
+
+		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil {
+			return false, false
+		}
+
+		if out.Data.ActiveSessionID != "" && out.Data.ActiveSessionID != sessionID {
+			return false, false
+		}
+
+		return out.Data.Busy, true
+	}
+}
+
 // newID returns a random 128-bit hex id for run message and conversation ids.
 func newID() string {
 	var b [16]byte

@@ -122,6 +122,89 @@ func TestHTTPLauncherStreamableHTTPEndpoint(t *testing.T) {
 }
 
 // TestHTTPLauncherCapabilities mirrors the stdio ACP capability set.
+// TestHTTPLauncherProbesTurnActivity verifies the ACP-over-HTTP session exposes
+// the configured liveness probe for its own session id, and reports that it
+// cannot tell when no probe is configured.
+func TestHTTPLauncherProbesTurnActivity(t *testing.T) {
+	srv := fakeACPServer(t)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Without a probe the transport must not claim to know.
+	plain := acp.NewHTTPLauncher(acp.HTTPConfig{Name: "fake", BaseURL: srv.URL})
+
+	sess, err := plain.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if _, known := sess.(agent.ActivityReporter).Busy(ctx); known {
+		t.Fatal("a transport without a status API must report known=false")
+	}
+
+	_ = sess.Cancel()
+
+	// With a probe, the launcher passes the server base and the negotiated
+	// session id so the adapter can ask about the right session.
+	var gotBase, gotSession string
+
+	ln := acp.NewHTTPLauncher(acp.HTTPConfig{
+		Name: "fake", BaseURL: srv.URL,
+		Busy: func(_ context.Context, base, sessionID string) (bool, bool) {
+			gotBase, gotSession = base, sessionID
+
+			return true, true
+		},
+	})
+
+	sess2, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	busy, known := sess2.(agent.ActivityReporter).Busy(ctx)
+	if !known || !busy {
+		t.Fatalf("busy=%v known=%v, want true/true from the configured probe", busy, known)
+	}
+
+	if gotBase != srv.URL || gotSession != "s1" {
+		t.Fatalf("probe args = (%q, %q), want (%q, %q)", gotBase, gotSession, srv.URL, "s1")
+	}
+
+	_ = sess2.Cancel()
+}
+
+// TestHTTPLauncherKeepsEveryTextChunk verifies the turn limit wrapper does not
+// consume the consumer's event stream: an early version drained it to notice the
+// turn ending and silently ate every other chunk, so replies came out as
+// "EFIJ" instead of "ABCDEFGHIJ".
+func TestHTTPLauncherKeepsEveryTextChunk(t *testing.T) {
+	srv := fakeACPServer(t)
+	defer srv.Close()
+
+	ln := acp.NewHTTPLauncher(acp.HTTPConfig{Name: "fake", BaseURL: srv.URL, MaxConcurrent: 2})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var text string
+	for ev := range sess.Events() {
+		if ev.Kind == agent.EventTextDelta {
+			text += ev.Text
+		}
+	}
+
+	if text != "pong" {
+		t.Fatalf("text = %q, want %q: every chunk must reach the consumer", text, "pong")
+	}
+}
+
 func TestHTTPLauncherCapabilities(t *testing.T) {
 	ln := acp.NewHTTPLauncher(acp.HTTPConfig{Name: "fake", BaseURL: "http://127.0.0.1:1"})
 	caps := ln.Capabilities()

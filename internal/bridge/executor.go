@@ -415,29 +415,49 @@ func (e *CLIExecutor) pump(
 			// Silence is not proof of a stall: a backend running a long tool
 			// emits nothing between the tool's start and its end. Ask the
 			// backend whether the turn is still progressing before failing a
-			// turn that may be perfectly healthy. Backends that cannot answer
-			// keep the idle policy.
-			if e.stillBusy(sess) {
+			// turn that may be perfectly healthy.
+			//
+			// A probe that cannot answer is not evidence of a stall either: a
+			// status API scoped to one session cannot describe two concurrent
+			// turns, and mistaking that for a dead turn killed healthy work.
+			// Only an explicit "not progressing" fails the turn, and only a
+			// backend with no probe at all keeps the plain idle policy.
+			switch e.probeActivity(sess) {
+			case activityBusy, activityUnknown:
 				lastActivity = time.Now()
 				idle.Reset(e.idleTimeout)
 
 				continue
+			case activityIdle, activityUnavailable:
+				e.idleTimeoutFail(ec, taskID, sess, sink, emit)
+
+				return
 			}
-
-			e.idleTimeoutFail(ec, taskID, sess, sink, emit)
-
-			return
 		}
 	}
 }
 
-// stillBusy asks a session that can report its own activity whether the turn is
-// still progressing. It is false for backends that cannot tell, so the caller
-// falls back to the idle policy.
-func (e *CLIExecutor) stillBusy(sess agent.Session) bool {
+// activity is what a liveness probe reported about the turn.
+type activity int
+
+const (
+	// activityUnavailable means the backend has no way to report activity, so
+	// the plain idle policy applies.
+	activityUnavailable activity = iota
+	// activityUnknown means the backend has a probe but could not answer. That
+	// is not evidence the turn stopped, so it must not fail the turn.
+	activityUnknown
+	// activityBusy means the backend confirms the turn is still progressing.
+	activityBusy
+	// activityIdle means the backend confirms the turn is not progressing.
+	activityIdle
+)
+
+// probeActivity asks a session that can report its own activity about the turn.
+func (e *CLIExecutor) probeActivity(sess agent.Session) activity {
 	reporter, ok := sess.(agent.ActivityReporter)
 	if !ok {
-		return false
+		return activityUnavailable
 	}
 
 	// Bound the probe so a hung status endpoint cannot itself stall the task.
@@ -446,7 +466,14 @@ func (e *CLIExecutor) stillBusy(sess agent.Session) bool {
 
 	busy, known := reporter.Busy(ctx)
 
-	return known && busy
+	switch {
+	case !known:
+		return activityUnknown
+	case busy:
+		return activityBusy
+	default:
+		return activityIdle
+	}
 }
 
 // activityProbeTimeout bounds the liveness probe made when the idle timer fires.
