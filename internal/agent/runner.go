@@ -224,11 +224,11 @@ func (r *Runner) readLoop(
 	defer closeRaw(proc.rawOut)
 	defer closeRaw(proc.rawErr)
 	defer r.live.CompareAndDelete(taskID, proc)
-	defer func() {
-		if r.procs != nil {
-			r.procs.Remove(proc.pgid)
-		}
-	}()
+	// The record is kept while the group is still alive, not merely while its
+	// output is open: a CLI that closes stdout can outlive its read loop, and
+	// dropping the record then would put it beyond the reach of both shutdown
+	// and the orphan sweep.
+	defer r.forgetProcess(proc)
 
 	alive := true
 	emit := func(e Event) {
@@ -286,6 +286,24 @@ func (r *Runner) watchCancellation(ctx context.Context, proc *Process) {
 	}
 }
 
+// forgetProcess drops a process from the registry once it is really gone.
+//
+// The read loop ends when the CLI closes stdout, which is not the same moment the
+// process exits: a server-backed CLI can close its output and keep running. The
+// group is therefore checked, and a survivor is left registered so shutdown and
+// the next startup's sweep can still find it.
+func (r *Runner) forgetProcess(proc *Process) {
+	if r.procs == nil || proc.pgid <= 0 {
+		return
+	}
+
+	if processAlive(proc.pgid) {
+		return
+	}
+
+	r.procs.Remove(proc.pgid)
+}
+
 // Kill terminates the process group for taskID (SIGTERM, then SIGKILL).
 func (r *Runner) Kill(taskID string) {
 	v, ok := r.live.LoadAndDelete(taskID)
@@ -295,12 +313,32 @@ func (r *Runner) Kill(taskID string) {
 
 	p := v.(*Process)
 	p.stop()
+
+	// Collected before the group is signalled: killing the parent reparents its
+	// children, which erases the links that find them.
+	descendants := descendantPIDs(p.pgid)
+
 	terminateGroup(p)
 
 	select {
 	case <-p.done:
 	case <-time.After(5 * time.Second):
 		killGroup(p)
+	}
+
+	// A background process the CLI detached with an ampersand, nohup or setsid
+	// left the group, so the group signal cannot reach it.
+	binary := ""
+	if p.cmd != nil {
+		binary = p.cmd.Path
+	}
+
+	for _, pid := range descendants {
+		killDescendant(pid, binary)
+	}
+
+	if r.procs != nil && !processAlive(p.pgid) {
+		r.procs.Remove(p.pgid)
 	}
 }
 

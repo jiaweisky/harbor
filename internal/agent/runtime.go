@@ -3,8 +3,10 @@ package agent
 import (
 	"compress/gzip"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // RawStream writes each task's CLI stdout and stderr under dir for replay and
@@ -31,9 +33,40 @@ type Runtime struct {
 	Raw   *RawStream
 }
 
+// ShutdownGrace bounds how long the CLIs get to exit on their own before the
+// remaining process groups are forced.
+const ShutdownGrace = 5 * time.Second
+
+// Close stops every CLI process this instance started. Harbor owns those
+// processes, so it terminates them itself rather than relying on each CLI to
+// notice that Harbor is going away: a server-backed CLI keeps running after its
+// parent exits, and an agent's background process outlives its turn. Anything
+// still standing is forced after ShutdownGrace.
+//
+// This is the clean-shutdown path. SweepOrphans covers the other one: a previous
+// Harbor that died without getting here.
+func (r *Runtime) Close() error {
+	if r == nil || r.Procs == nil {
+		return nil
+	}
+
+	r.Procs.KillAll(ShutdownGrace)
+
+	return nil
+}
+
 // NewRuntime builds the runtime facilities. An empty stateDir disables orphan
 // tracking; an empty rawStreamDir disables raw stream logging.
+//
+// It also makes this process the subreaper for its descendants. A background
+// process a CLI detaches would otherwise be reparented to init and escape every
+// later sweep; as a subreaper Harbor adopts it instead and can still find it.
 func NewRuntime(stateDir, rawStreamDir string, rawStreamCompress bool) *Runtime {
+	if err := becomeSubreaper(); err != nil {
+		slog.Warn("cannot become the subreaper for CLI descendants; a detached background process may outlive Harbor",
+			"error", err)
+	}
+
 	return &Runtime{Procs: NewProcRegistry(stateDir), Raw: NewRawStream(rawStreamDir, rawStreamCompress)}
 }
 

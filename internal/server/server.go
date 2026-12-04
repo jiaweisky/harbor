@@ -91,10 +91,23 @@ type Servers struct {
 	TLSConfig *tls.Config
 
 	closers []io.Closer
+	// runtime stops the CLI processes this instance started. It is closed last,
+	// after the stores and views, so a CLI cannot write through a resource that
+	// was already released.
+	runtime *agent.Runtime
 }
 
-// Close releases stores, isolation locks, and mounted per-context views.
-func (s *Servers) Close() error { return closeAll(s.closers) }
+// Close stops the CLI processes this instance owns, then releases stores,
+// isolation locks, and mounted per-context views.
+func (s *Servers) Close() error {
+	if s.runtime != nil {
+		if err := s.runtime.Close(); err != nil {
+			return err
+		}
+	}
+
+	return closeAll(s.closers)
+}
 
 // New builds the HTTP handler for the configured agents and loads the listener
 // TLS configuration.
@@ -208,7 +221,7 @@ func newServers(ctx context.Context, cfg *config.Config, rt *agent.Runtime) (*Se
 
 	httpHandler := traceMiddleware(CORSMiddleware(cfg.Server.CORSAllowedOrigins, mux))
 
-	return &Servers{HTTP: httpHandler, closers: b.closers}, nil
+	return &Servers{HTTP: httpHandler, closers: b.closers, runtime: rt}, nil
 }
 
 // closeAll closes every closer, returning the first error.
