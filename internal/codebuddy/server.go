@@ -428,7 +428,13 @@ func ACPBusy(headers http.Header) func(context.Context, string, string) (bool, b
 			return false, false
 		}
 
-		if out.Data.ActiveSessionID != "" && out.Data.ActiveSessionID != sessionID {
+		// The status object describes one session at a time: the server exposes
+		// a single activeSessionId even though it tracks a run state per
+		// session. Its busy flag is therefore only evidence about the session it
+		// names. For any other session the answer would be "some other session
+		// is not running", which says nothing about this turn, so report the
+		// probe as inconclusive rather than idle.
+		if out.Data.ActiveSessionID != sessionID {
 			return false, false
 		}
 

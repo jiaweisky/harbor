@@ -287,10 +287,21 @@ func TestACPBusyProbesServerStatus(t *testing.T) {
 		t.Fatalf("busy=%v known=%v, want true/true for the active session", got, known)
 	}
 
-	// A status naming another session says nothing about this one.
+	// A status naming another session says nothing about this one — including
+	// when it reports idle, which would otherwise be read as "this turn died".
 	if _, known := probe(ctx, srv.URL, "ses_other"); known {
 		t.Fatal("a status for a different session must not be reported as known")
 	}
+
+	// The same holds while that other session is idle: the answer still belongs
+	// to the session the status names, not to the one being probed.
+	busy.Store(false)
+
+	if _, known := probe(ctx, srv.URL, "ses_other"); known {
+		t.Fatal("an idle status for a different session must not be reported as known")
+	}
+
+	busy.Store(true)
 
 	busy.Store(false)
 
