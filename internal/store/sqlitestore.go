@@ -47,6 +47,112 @@ func NewSQLiteStore(path string) (*SQLiteStore, error) {
 // Close closes the database.
 func (s *SQLiteStore) Close() error { return s.db.Close() }
 
+// ReconcileInterrupted fails every task left in a non-terminal state.
+//
+// A task's execution lives in this process: the CLI session, its context, and
+// the goroutine pumping its events. A task the store still records as working
+// therefore has no runner after a restart, and nothing will ever move it: the
+// client polls a task that can no longer make progress. Marking it failed tells
+// the client the truth and stops it waiting on a phantom.
+//
+// The tasks table stores the whole A2A task as JSON, so the update rewrites that
+// document and its derived columns together.
+func (s *SQLiteStore) ReconcileInterrupted(ctx context.Context, reason string) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, version, data FROM tasks WHERE status NOT IN (?, ?, ?)`,
+		string(a2a.TaskStateCompleted), string(a2a.TaskStateFailed), string(a2a.TaskStateCanceled))
+	if err != nil {
+		return 0, err
+	}
+
+	type stale struct {
+		id      string
+		version int64
+		data    []byte
+	}
+
+	var pending []stale
+
+	for rows.Next() {
+		var r stale
+		if err := rows.Scan(&r.id, &r.version, &r.data); err != nil {
+			_ = rows.Close()
+
+			return 0, err
+		}
+
+		pending = append(pending, r)
+	}
+
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+
+		return 0, err
+	}
+
+	_ = rows.Close()
+
+	failed := 0
+
+	for _, r := range pending {
+		task, err := decodeTask(r.data)
+		if err != nil {
+			continue
+		}
+
+		task.Status = a2a.TaskStatus{
+			State:   a2a.TaskStateFailed,
+			Message: interruptedMessage(reason),
+		}
+
+		// Flush artifacts so a client sees the text the turn produced before it
+		// was cut off, rather than only the failure.
+		if err := s.rewriteTask(ctx, r.id, r.version, task); err != nil {
+			continue
+		}
+
+		failed++
+	}
+
+	return failed, nil
+}
+
+// rewriteTask stores task at the next version, ignoring concurrent updates: the
+// task has no runner, so nothing else can legitimately be writing it.
+func (s *SQLiteStore) rewriteTask(ctx context.Context, id string, version int64, task *a2a.Task) error {
+	data, err := json.Marshal(task)
+	if err != nil {
+		return err
+	}
+
+	_, err = s.db.ExecContext(ctx, `UPDATE tasks
+		SET status = ?, status_ts = ?, updated_at = ?, version = ?, data = ?
+		WHERE id = ?`,
+		string(task.Status.State), statusNanos(task), s.now().UnixNano(), version+1, data, id)
+
+	return err
+}
+
+// interruptedMessage builds the status message explaining a task was cut off by
+// a restart.
+func interruptedMessage(reason string) *a2a.Message {
+	msg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(reason))
+	if msg.Metadata == nil {
+		msg.Metadata = map[string]any{}
+	}
+
+	msg.Metadata[metaKeyErrorCode] = codeInterrupted
+
+	return msg
+}
+
+// codeInterrupted marks a task failed because its execution did not survive a
+// restart, distinct from a timeout or an agent error.
+const codeInterrupted = "interrupted"
+
+// metaKeyErrorCode is the status-message metadata key carrying a machine-readable
+// failure code, matching the bridge's contract.
+const metaKeyErrorCode = "harbor.errorCode"
+
 func initSchema(db *sql.DB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS tasks (

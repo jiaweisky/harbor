@@ -236,6 +236,17 @@ func newTaskStore(sc config.ServerConfig) (taskstore.Store, error) {
 		return nil, fmt.Errorf("task store: %w", err)
 	}
 
+	// A persisted task in a non-terminal state has no runner: its execution
+	// belonged to a process that no longer exists. Failing it here, before the
+	// server accepts work, keeps a client from polling a task that can never
+	// move again.
+	if n, err := ts.ReconcileInterrupted(context.Background(),
+		"task interrupted: the agent restarted before this turn finished"); err != nil {
+		slog.Warn("could not reconcile interrupted tasks", "error", err)
+	} else if n > 0 {
+		slog.Warn("failed tasks interrupted by a restart", "count", n)
+	}
+
 	return ts, nil
 }
 

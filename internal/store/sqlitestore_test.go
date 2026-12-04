@@ -42,6 +42,71 @@ func TestSQLiteStoreSurvivesReopen(t *testing.T) {
 	}
 }
 
+// TestReconcileInterruptedFailsWorkingTasks verifies a task left working by a
+// restart is failed, while terminal tasks are left alone: a working task has no
+// runner after a restart, so nothing could ever move it again.
+func TestReconcileInterruptedFailsWorkingTasks(t *testing.T) {
+	ctx := context.Background()
+	s, err := store.NewSQLiteStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+
+	for _, id := range []a2a.TaskID{"working", "done", "canceled"} {
+		state := a2a.TaskStateWorking
+		switch id {
+		case "done":
+			state = a2a.TaskStateCompleted
+		case "canceled":
+			state = a2a.TaskStateCanceled
+		}
+
+		if _, err := s.Create(ctx, &a2a.Task{ID: id, ContextID: "c1", Status: a2a.TaskStatus{State: state}}); err != nil {
+			t.Fatalf("Create %s: %v", id, err)
+		}
+	}
+
+	n, err := s.ReconcileInterrupted(ctx, "interrupted by restart")
+	if err != nil {
+		t.Fatalf("ReconcileInterrupted: %v", err)
+	}
+
+	if n != 1 {
+		t.Fatalf("reconciled %d tasks, want 1 (only the working one)", n)
+	}
+
+	working, err := s.Get(ctx, "working")
+	if err != nil {
+		t.Fatalf("Get working: %v", err)
+	}
+
+	if working.Task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("state = %q, want failed", working.Task.Status.State)
+	}
+
+	if working.Task.Status.Message == nil ||
+		working.Task.Status.Message.Metadata["harbor.errorCode"] != "interrupted" {
+		t.Fatalf("status message = %+v, want an interrupted error code", working.Task.Status.Message)
+	}
+
+	for _, id := range []a2a.TaskID{"done", "canceled"} {
+		got, err := s.Get(ctx, id)
+		if err != nil {
+			t.Fatalf("Get %s: %v", id, err)
+		}
+
+		if got.Task.Status.State == a2a.TaskStateFailed {
+			t.Fatalf("task %s was a terminal state and must not be rewritten", id)
+		}
+	}
+
+	// Idempotent: a second pass has nothing left to fail.
+	if n, err := s.ReconcileInterrupted(ctx, "again"); err != nil || n != 0 {
+		t.Fatalf("second pass = (%d, %v), want (0, nil)", n, err)
+	}
+}
+
 // TestSQLiteStoreVersions verifies create/update versioning and the rejected
 // upgrade when the previous version does not match.
 func TestSQLiteStoreVersions(t *testing.T) {
