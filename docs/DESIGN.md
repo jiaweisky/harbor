@@ -45,6 +45,7 @@ Their **discovery, authentication, session, task, streaming, and capability mode
 | **Configuration-first extension** | Adding a CLI prefers YAML configuration + built-in parser; only special cases require writing Go code. |
 | **A2A semantic alignment** | Precisely express CLI behavior using A2A's `TaskState`, `contextId`, `artifact`, and `input-required`. |
 | **Mechanisms built in, policies configurable** | Harbor only builds in mechanisms with "enforceable boundaries" (auth hooks, workdir constraints, process isolation, concurrency/timeout ceilings); the specific toggles and values are all configuration items, defaulting to least privilege. |
+| **State comes from the event stream, never from polling or elapsed time** | A CLI's session state — running, idle, finished, waiting — is asserted only by what the CLI reports on its own event stream. Harbor never infers state from a timer, a sampled status object, or how long something has been quiet. |
 
 ### 2.1 Mechanisms vs. Policies
 
@@ -60,6 +61,35 @@ Sandboxing, authentication, dangerous switches, etc. are all **configurable poli
 | Concurrency/timeout | `agents[].limits.*` | conservative values | Increase throughput |
 
 > Conclusion: Harbor guarantees "boundaries can be enforced", but does not decide policies on behalf of the deployer; dangerous capabilities are always opt-in and are highlighted with warnings in the startup log.
+
+### 2.2 State Is Read From the Event Stream, Not Sampled
+
+Everything Harbor says about a running turn must originate from a message the
+CLI sent. It must never be derived from a clock, a sampled status object, or a
+threshold chosen by inspection.
+
+**Why.** A sampled source answers a different question than the one asked. A part
+that stays `running` in a status object cannot distinguish a long tool from a
+process that died and was never updated, so any threshold that resolves the
+ambiguity is a guess: too low it kills healthy work, too high it keeps a dead
+turn alive forever. Both failures were observed here. A timer has the same defect
+in a different shape — quiet is not idle, and a backend running a long tool emits
+nothing for minutes.
+
+**What the event stream provides.** The CLI reports its own state transitions:
+`busy`, `idle`, `session.idle`. When the backend stops working it says so, and
+when it is working it announced that too.
+
+**Consequences for an implementation.**
+
+- A liveness question is answered by remembering the last state the stream
+  asserted, not by asking a status endpoint and not by measuring silence.
+- A status endpoint may be used to *establish* a session, or to recover after a
+  lost subscription, but never to overrule what the stream last said.
+- Timeouts remain, but they bound the *task* (`limits.timeout`), a policy the
+  deployer sets; they are not a substitute for knowing the state.
+- Where a backend exposes no stream, the mode is unsuitable for long turns. That
+  is a capability gap to record, not to paper over with thresholds.
 
 ---
 
