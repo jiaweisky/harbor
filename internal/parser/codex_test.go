@@ -19,7 +19,8 @@ func collect(t *testing.T, p agent.Parser, rec string) []agent.Event {
 func TestCodexFileChangeAndUsage(t *testing.T) {
 	p := parser.NewCodex()
 
-	fileChange := `{"type":"item.completed","item":{"type":"file_change","changes":{"/w/main.go":{"kind":"update","unified_diff":"--- a\n+++ b"}}}}`
+	fileChange := `{"type":"item.completed","item":{"type":"file_change","changes":{"/w/main.go":{"kind":"update",` +
+		`"unified_diff":"--- a\n+++ b"}}}}`
 	evs := collect(t, p, fileChange)
 	if len(evs) != 1 || evs[0].Kind != agent.EventToolCall || evs[0].Tool != "file_change" {
 		t.Fatalf("file_change: %+v", evs)

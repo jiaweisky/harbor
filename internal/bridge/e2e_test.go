@@ -125,6 +125,8 @@ func sendTask(t *testing.T, h a2asrv.RequestHandler, m *a2a.Message) (*a2a.Task,
 
 // sendAndExpect runs one prompt and asserts the task completes quickly with want
 // text (a fast completion proves the CLI result ends the task, not a timeout).
+//
+//nolint:unused // called only from the real-CLI tests behind build tags.
 func sendAndExpect(t *testing.T, h a2asrv.RequestHandler, m *a2a.Message, want string) {
 	t.Helper()
 	task, elapsed := sendTask(t, h, m)
@@ -139,6 +141,8 @@ func sendAndExpect(t *testing.T, h a2asrv.RequestHandler, m *a2a.Message, want s
 // cancelRunningTask starts a task, waits for the CLI to actually run, cancels it
 // through the A2A CancelTask path, and asserts it ends canceled. It skips if the
 // task completes before the cancel. Shared by the tagged real-CLI tests.
+//
+//nolint:unused // called only from the real-CLI tests behind build tags.
 func cancelRunningTask(t *testing.T, h a2asrv.RequestHandler, prompt string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -1247,7 +1251,8 @@ func TestConfiguredExtensionOverridesInteraction(t *testing.T) {
 // while the field itself stays present (non-nil, empty).
 func TestCardNoSkills(t *testing.T) {
 	ln := newLauncher(t, scriptPath(t, "fake-codebuddy.sh"), "stream-json", nil, nil)
-	card := bridge.BuildCard(ln, core.AgentSpec{Card: core.CardSpec{Name: "CodeBuddy"}}, "http://example/agents/cb/", false)
+	spec := core.AgentSpec{Card: core.CardSpec{Name: "CodeBuddy"}}
+	card := bridge.BuildCard(ln, spec, "http://example/agents/cb/", false)
 	if card.Skills == nil || len(card.Skills) != 0 {
 		t.Fatalf("skills = %+v, want an empty (non-nil) slice", card.Skills)
 	}
@@ -1669,7 +1674,8 @@ func TestWorkdirApplied(t *testing.T) {
 
 func TestCardUsesDisplayName(t *testing.T) {
 	ln := newLauncher(t, scriptPath(t, "fake-codebuddy.sh"), "stream-json", nil, nil)
-	card := bridge.BuildCard(ln, core.AgentSpec{Card: core.CardSpec{Name: "CodeBuddy Pro"}}, "http://example/agents/cb/", false)
+	spec := core.AgentSpec{Card: core.CardSpec{Name: "CodeBuddy Pro"}}
+	card := bridge.BuildCard(ln, spec, "http://example/agents/cb/", false)
 	if card.Name != "CodeBuddy Pro" {
 		t.Fatalf("card name = %q", card.Name)
 	}

@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -125,9 +126,9 @@ func appendLog(env, line string) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
-	fmt.Fprintln(f, line)
+	_, _ = fmt.Fprintln(f, line)
 }
 
 // fake-acp implements initialize, session/new and one prompt turn that
@@ -147,7 +148,9 @@ func acpMain() {
 	}
 
 	line := readLine()
-	emit(`{"jsonrpc":"2.0","id":` + idOf(line) + `,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],"agentInfo":{"name":"fake","version":"0"}}}`)
+	emit(`{"jsonrpc":"2.0","id":` + idOf(line) +
+		`,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],` +
+		`"agentInfo":{"name":"fake","version":"0"}}}`)
 
 	line = readLine()
 	appendLog("FAKE_ACP_LOG", line)
@@ -155,13 +158,21 @@ func acpMain() {
 
 	line = readLine()
 	promptID := idOf(line)
-	emit(`{"jsonrpc":"2.0","id":9001,"method":"session/request_permission","params":{"sessionId":"ses_fake","toolCall":{"toolCallId":"tc1","title":"run tests","kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`)
+	emit(`{"jsonrpc":"2.0","id":9001,"method":"session/request_permission",` +
+		`"params":{"sessionId":"ses_fake","toolCall":{"toolCallId":"tc1","title":"run tests",` +
+		`"kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow",` +
+		`"kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`)
 	readLine() // the client's answer
 
-	emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}`)
-	emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}`)
-	emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" world"}}}}`)
-	emit(`{"jsonrpc":"2.0","id":` + promptID + `,"result":{"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":2,"totalTokens":9}}}`)
+	emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake",` +
+		`"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}`)
+	emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake",` +
+		`"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}`)
+	emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake",` +
+		`"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" world"}}}}`)
+	emit(`{"jsonrpc":"2.0","id":` + promptID +
+		`,"result":{"stopReason":"end_turn",` +
+		`"usage":{"inputTokens":7,"outputTokens":2,"totalTokens":9}}}`)
 
 	time.Sleep(10 * time.Second)
 }
@@ -215,7 +226,9 @@ func dockerMain() {
 	cmd := exec.Command(rest[0], rest[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	err := cmd.Run()
-	if ee, ok := err.(*exec.ExitError); ok {
+
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
 		os.Exit(ee.ExitCode())
 	}
 
@@ -228,8 +241,11 @@ func dockerMain() {
 // logs the control_response, then emits the terminal result.
 func formMain() {
 	readLine()
-	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserForStructuredInput","input":{"message":"Pick a color"}}]}}`)
-	emit(`{"type":"control_request","request_id":"el_1","request":{"subtype":"elicitation_create","mode":"form","message":"Pick a color","requestedSchema":{"type":"object","properties":{"color":{"type":"string","enum":["red","blue"]}},"required":["color"]}}}`)
+	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserForStructuredInput",` +
+		`"input":{"message":"Pick a color"}}]}}`)
+	emit(`{"type":"control_request","request_id":"el_1","request":{"subtype":"elicitation_create",` +
+		`"mode":"form","message":"Pick a color","requestedSchema":{"type":"object",` +
+		`"properties":{"color":{"type":"string","enum":["red","blue"]}},"required":["color"]}}}`)
 
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
@@ -252,8 +268,8 @@ func mutateMain() {
 		os.Exit(1)
 	}
 
-	fmt.Fprintln(f, "appended line")
-	f.Close()
+	_, _ = fmt.Fprintln(f, "appended line")
+	_ = f.Close()
 	out("done")
 }
 
@@ -262,7 +278,8 @@ func mutateMain() {
 func permissionMain() {
 	readLine()
 	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"echo hi"}}]}}`)
-	emit(`{"type":"control_request","request_id":"perm_test_1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"},"tool_use_id":"toolu_1"}}`)
+	emit(`{"type":"control_request","request_id":"perm_test_1","request":{"subtype":"can_use_tool",` +
+		`"tool_name":"Bash","input":{"command":"echo hi"},"tool_use_id":"toolu_1"}}`)
 
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
@@ -271,7 +288,8 @@ func permissionMain() {
 		}
 	}
 
-	emit(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"hi","is_error":false}]}}`)
+	emit(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1",` +
+		`"content":"hi","is_error":false}]}}`)
 	emit(`{"type":"assistant","message":{"content":[{"type":"text","text":"allowed"}]}}`)
 	emit(`{"type":"result","result":"allowed","is_error":false}`)
 }
@@ -279,7 +297,8 @@ func permissionMain() {
 // fake-plan requests plan approval via ExitPlanMode (can_use_tool), logs the
 // control_response, then emits the terminal result.
 func planMain() {
-	emit(`{"type":"control_request","request_id":"plan_1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"Create README.md"}}}`)
+	emit(`{"type":"control_request","request_id":"plan_1","request":{"subtype":"can_use_tool",` +
+		`"tool_name":"ExitPlanMode","input":{"plan":"Create README.md"}}}`)
 
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
@@ -298,8 +317,14 @@ func planMain() {
 // request, waits for the answer, then emits the terminal result.
 func questionMain() {
 	readLine()
-	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","input":{"questions":[{"question":"Favorite color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":""},{"label":"Blue","description":""}]}]}}]}}`)
-	emit(`{"type":"control_request","request_id":"perm_q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Favorite color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":""},{"label":"Blue","description":""}]}]},"tool_use_id":"t1"}}`)
+	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion",` +
+		`"input":{"questions":[{"question":"Favorite color?","header":"Color",` +
+		`"multiSelect":false,"options":[{"label":"Red","description":""},{"label":"Blue",` +
+		`"description":""}]}]}}]}}`)
+	emit(`{"type":"control_request","request_id":"perm_q1","request":{"subtype":"can_use_tool",` +
+		`"tool_name":"AskUserQuestion","input":{"questions":[{"question":"Favorite color?",` +
+		`"header":"Color","multiSelect":false,"options":[{"label":"Red",` +
+		`"description":""},{"label":"Blue","description":""}]}]},"tool_use_id":"t1"}}`)
 
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
@@ -316,7 +341,10 @@ func questionMain() {
 // request and records the control_response the client sends back.
 func questionMultiMain() {
 	readLine()
-	emit(`{"type":"control_request","request_id":"perm_qm","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Favorite color?","header":"Color","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Favorite animal?","header":"Animal","options":[{"label":"Cat"},{"label":"Dog"}]}]},"tool_use_id":"t1"}}`)
+	emit(`{"type":"control_request","request_id":"perm_qm","request":{"subtype":"can_use_tool",` +
+		`"tool_name":"AskUserQuestion","input":{"questions":[{"question":"Favorite color?",` +
+		`"header":"Color","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Favorite animal?",` +
+		`"header":"Animal","options":[{"label":"Cat"},{"label":"Dog"}]}]},"tool_use_id":"t1"}}`)
 
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
@@ -344,7 +372,8 @@ func resumeMain() {
 
 	readLine()
 	emit(`{"type":"system","subtype":"init","session_id":"sess-xyz"}`)
-	emit(`{"type":"control_request","request_id":"perm_1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"}}}`)
+	emit(`{"type":"control_request","request_id":"perm_1","request":{"subtype":"can_use_tool",` +
+		`"tool_name":"Bash","input":{"command":"echo hi"}}}`)
 }
 
 // fake-slow stays alive between init and result for cancellation tests.
@@ -360,23 +389,29 @@ func slowMain() {
 func structuredMain() {
 	readLine()
 	emit(`{"type":"assistant","message":{"content":[{"type":"text","text":"Paris, 2.1M"}]}}`)
-	emit(`{"type":"result","result":"Paris, 2.1M","is_error":false,"structured_output":{"city":"Paris","population_millions":2.1}}`)
+	emit(`{"type":"result","result":"Paris, 2.1M","is_error":false,"structured_output":{"city":"Paris",` +
+		`"population_millions":2.1}}`)
 }
 
 // fake-trace emits reasoning, a tool call/result, and usage.
 func traceMain() {
 	emit(`{"type":"system","subtype":"init","session_id":"sess-t"}`)
-	emit(`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"let me think"}]},"session_id":"sess-t"}`)
-	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"session_id":"sess-t"}`)
-	emit(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"session_id":"sess-t"}`)
+	emit(`{"type":"assistant","message":{"content":[{"type":"thinking",` +
+		`"thinking":"let me think"}]},"session_id":"sess-t"}`)
+	emit(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash",` +
+		`"input":{"command":"ls"}}]},"session_id":"sess-t"}`)
+	emit(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1",` +
+		`"content":"ok"}]},"session_id":"sess-t"}`)
 	emit(`{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]},"session_id":"sess-t"}`)
-	emit(`{"type":"result","subtype":"success","result":"done","session_id":"sess-t","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":5,"output_tokens":3}}`)
+	emit(`{"type":"result","subtype":"success","result":"done","session_id":"sess-t",` +
+		`"is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":5,"output_tokens":3}}`)
 }
 
 // fake-usage emits a terminal result carrying token/cost usage.
 func usageMain() {
 	readLine()
-	emit(`{"type":"result","result":"ok","is_error":false,"total_cost_usd":0.0123,"usage":{"input_tokens":11,"output_tokens":22}}`)
+	emit(`{"type":"result","result":"ok",` +
+		`"is_error":false,"total_cost_usd":0.0123,"usage":{"input_tokens":11,"output_tokens":22}}`)
 }
 
 // fake-codex-appserver speaks just enough of the codex app-server protocol:
@@ -414,7 +449,8 @@ func codexAppServerMain() {
 			// A turn is bounded by its own lifecycle notifications, so announce
 			// the start. FAKE_TURN_HOLD keeps the turn open, like a long tool
 			// that emits nothing while it runs.
-			emit(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th_1","turn":{"id":"tu_1","status":"inProgress"}}}`)
+			emit(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th_1","turn":{"id":"tu_1",` +
+				`"status":"inProgress"}}}`)
 
 			if hold := os.Getenv("FAKE_TURN_HOLD"); hold != "" {
 				if d, err := time.ParseDuration(hold); err == nil {
@@ -423,14 +459,18 @@ func codexAppServerMain() {
 			}
 
 			if os.Getenv("FAKE_ITEMS") == "1" {
-				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1","item":{"type":"reasoning","text":"thinking"}}}`)
-				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1","item":{"type":"command_execution","command":"ls"}}}`)
-				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1","item":{"type":"file_change","changes":{"/w/a.go":{"kind":"update"}}}}}`)
+				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1",` +
+					`"item":{"type":"reasoning","text":"thinking"}}}`)
+				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1",` +
+					`"item":{"type":"command_execution","command":"ls"}}}`)
+				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1",` +
+					`"item":{"type":"file_change","changes":{"/w/a.go":{"kind":"update"}}}}}`)
 			} else {
 				emit(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th_1","delta":"po"}}`)
 				emit(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th_1","delta":"ng"}}`)
 			}
-			emit(`{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th_1","turn":{"id":"tu_1","status":"completed"}}}`)
+			emit(`{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th_1","turn":{"id":"tu_1",` +
+				`"status":"completed"}}}`)
 		}
 	}
 

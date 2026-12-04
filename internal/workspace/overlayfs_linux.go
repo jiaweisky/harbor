@@ -156,7 +156,7 @@ func probeOverlayFS(isolationRoot string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(base)
+	defer func() { _ = os.RemoveAll(base) }()
 
 	src := filepath.Join(base, "lower")
 	dst := filepath.Join(base, "view")
@@ -188,7 +188,7 @@ func probeOverlayFS(isolationRoot string) error {
 			IsolationOverlayFS, err,
 		)
 	}
-	defer unix.Unmount(merged, unix.MNT_DETACH)
+	defer func() { _ = unix.Unmount(merged, unix.MNT_DETACH) }()
 
 	if _, err := os.Stat(filepath.Join(merged, "probe")); err != nil {
 		return fmt.Errorf("overlayfs probe read: %w", err)

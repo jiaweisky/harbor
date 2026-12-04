@@ -412,7 +412,7 @@ func schemaArgs(tmpl []string, schema map[string]any) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("write output schema: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	if _, err := f.Write(raw); err != nil {
 		return nil, fmt.Errorf("write output schema: %w", err)

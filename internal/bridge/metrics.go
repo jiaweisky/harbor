@@ -132,25 +132,30 @@ func terminalOutcome(ev a2a.Event) (string, bool) {
 	return "", false
 }
 
+// printf writes one line of the exposition. The sink is an HTTP response writer,
+// so a failure surfaces as a broken connection rather than as an error to act on
+// here.
+func printf(w io.Writer, format string, a ...any) { _, _ = fmt.Fprintf(w, format, a...) }
+
 // WritePrometheus renders snapshots in the Prometheus text exposition format.
 func WritePrometheus(w io.Writer, snaps []MetricsSnapshot) {
 	sorted := append([]MetricsSnapshot(nil), snaps...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 
 	writeGauge := func(name, help string, value func(MetricsSnapshot) int64) {
-		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
+		printf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
 
 		for _, s := range sorted {
-			fmt.Fprintf(w, "%s{agent=%s} %d\n", name, promLabel(s.Name), value(s))
+			printf(w, "%s{agent=%s} %d\n", name, promLabel(s.Name), value(s))
 		}
 	}
 
-	fmt.Fprintf(w, "# HELP harbor_tasks_submitted_total Tasks submitted.\n# TYPE harbor_tasks_submitted_total counter\n")
+	printf(w, "# HELP harbor_tasks_submitted_total Tasks submitted.\n# TYPE harbor_tasks_submitted_total counter\n")
 	for _, s := range sorted {
-		fmt.Fprintf(w, "harbor_tasks_submitted_total{agent=%s} %d\n", promLabel(s.Name), s.Submitted)
+		printf(w, "harbor_tasks_submitted_total{agent=%s} %d\n", promLabel(s.Name), s.Submitted)
 	}
 
-	fmt.Fprintf(w, "# HELP harbor_tasks_total Tasks finished, by outcome.\n# TYPE harbor_tasks_total counter\n")
+	printf(w, "# HELP harbor_tasks_total Tasks finished, by outcome.\n# TYPE harbor_tasks_total counter\n")
 	for _, s := range sorted {
 		outcomes := []struct {
 			name  string
@@ -163,7 +168,7 @@ func WritePrometheus(w io.Writer, snaps []MetricsSnapshot) {
 		}
 
 		for _, o := range outcomes {
-			fmt.Fprintf(w, "harbor_tasks_total{agent=%s,outcome=%s} %d\n", promLabel(s.Name), promLabel(o.name), o.count)
+			printf(w, "harbor_tasks_total{agent=%s,outcome=%s} %d\n", promLabel(s.Name), promLabel(o.name), o.count)
 		}
 	}
 
@@ -179,38 +184,38 @@ func WritePrometheus(w io.Writer, snaps []MetricsSnapshot) {
 // stored non-cumulative and summed here into the cumulative form Prometheus
 // expects.
 func writeDurationHistogram(w io.Writer, snaps []MetricsSnapshot) {
-	fmt.Fprintf(w, "# HELP harbor_task_duration_seconds Task duration from submission to terminal.\n"+
+	printf(w, "# HELP harbor_task_duration_seconds Task duration from submission to terminal.\n"+
 		"# TYPE harbor_task_duration_seconds histogram\n")
 
 	for _, s := range snaps {
 		var cumulative int64
 		for i, bound := range durationBucketBounds {
 			cumulative += s.DurationBuckets[i]
-			fmt.Fprintf(w, "harbor_task_duration_seconds_bucket{agent=%s,le=%s} %d\n",
+			printf(w, "harbor_task_duration_seconds_bucket{agent=%s,le=%s} %d\n",
 				promLabel(s.Name), promLabel(strconv.FormatFloat(bound, 'g', -1, 64)), cumulative)
 		}
 
-		fmt.Fprintf(w, "harbor_task_duration_seconds_bucket{agent=%s,le=\"+Inf\"} %d\n", promLabel(s.Name), s.DurationCount)
-		fmt.Fprintf(w, "harbor_task_duration_seconds_sum{agent=%s} %g\n", promLabel(s.Name), s.DurationSumSeconds)
-		fmt.Fprintf(w, "harbor_task_duration_seconds_count{agent=%s} %d\n", promLabel(s.Name), s.DurationCount)
+		printf(w, "harbor_task_duration_seconds_bucket{agent=%s,le=\"+Inf\"} %d\n", promLabel(s.Name), s.DurationCount)
+		printf(w, "harbor_task_duration_seconds_sum{agent=%s} %g\n", promLabel(s.Name), s.DurationSumSeconds)
+		printf(w, "harbor_task_duration_seconds_count{agent=%s} %d\n", promLabel(s.Name), s.DurationCount)
 	}
 }
 
 // writeUsageCounters renders the token and cost totals reported by the CLI.
 func writeUsageCounters(w io.Writer, snaps []MetricsSnapshot) {
-	fmt.Fprintf(w, "# HELP harbor_task_tokens_total Tokens reported by the CLI, by direction.\n"+
+	printf(w, "# HELP harbor_task_tokens_total Tokens reported by the CLI, by direction.\n"+
 		"# TYPE harbor_task_tokens_total counter\n")
 
 	for _, s := range snaps {
-		fmt.Fprintf(w, "harbor_task_tokens_total{agent=%s,direction=\"input\"} %d\n", promLabel(s.Name), s.TokensIn)
-		fmt.Fprintf(w, "harbor_task_tokens_total{agent=%s,direction=\"output\"} %d\n", promLabel(s.Name), s.TokensOut)
+		printf(w, "harbor_task_tokens_total{agent=%s,direction=\"input\"} %d\n", promLabel(s.Name), s.TokensIn)
+		printf(w, "harbor_task_tokens_total{agent=%s,direction=\"output\"} %d\n", promLabel(s.Name), s.TokensOut)
 	}
 
-	fmt.Fprintf(w, "# HELP harbor_task_cost_usd_total Reported task cost in USD.\n"+
+	printf(w, "# HELP harbor_task_cost_usd_total Reported task cost in USD.\n"+
 		"# TYPE harbor_task_cost_usd_total counter\n")
 
 	for _, s := range snaps {
-		fmt.Fprintf(w, "harbor_task_cost_usd_total{agent=%s} %g\n", promLabel(s.Name), s.CostUSD)
+		printf(w, "harbor_task_cost_usd_total{agent=%s} %g\n", promLabel(s.Name), s.CostUSD)
 	}
 }
 

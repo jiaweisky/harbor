@@ -26,7 +26,7 @@ func ensureWorktree(repo, dst string) error {
 func gitWorktree(repo, dst string) error {
 	cmd := exec.Command("git", "-C", repo, "worktree", "add", "--detach", dst, "HEAD")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git worktree add: %v: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("git worktree add: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
 	return nil

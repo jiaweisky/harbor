@@ -31,7 +31,8 @@ func TestRealOpencodeServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	sess, err := ln.Start(ctx, &agent.Request{Prompt: "create a file named oc-real.txt containing exactly hello real, then reply done"})
+	const prompt = "create a file named oc-real.txt containing exactly hello real, then reply done"
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: prompt})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

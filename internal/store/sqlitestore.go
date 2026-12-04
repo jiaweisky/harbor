@@ -352,7 +352,7 @@ func (s *SQLiteStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var got []taskRow
 	for rows.Next() {

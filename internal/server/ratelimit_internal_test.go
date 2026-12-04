@@ -14,8 +14,11 @@ func TestRateLimiterRefill(t *testing.T) {
 	l := newRateLimiter(&config.RateLimitConfig{PerMinute: 60, Burst: 2}, false)
 	l.now = func() time.Time { return now }
 
-	if !l.allow("k") || !l.allow("k") {
-		t.Fatal("the first two requests should be allowed")
+	if !l.allow("k") {
+		t.Fatal("the first request should be allowed")
+	}
+	if !l.allow("k") {
+		t.Fatal("the second request should be allowed")
 	}
 	if l.allow("k") {
 		t.Fatal("the third request should be limited")

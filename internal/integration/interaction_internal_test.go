@@ -56,7 +56,8 @@ func TestApplyInteractionMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("non-interactive: %v", err)
 	}
-	if c := got.Capabilities(); c.Permission != agent.PermFlagOnly || c.PlanApproval || c.InputRequiredResume || c.AskQuestion {
+	c := got.Capabilities()
+	if c.Permission != agent.PermFlagOnly || c.PlanApproval || c.InputRequiredResume || c.AskQuestion {
 		t.Fatalf("non-interactive: caps = %+v", c)
 	}
 

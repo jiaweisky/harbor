@@ -148,8 +148,11 @@ func TestServerLauncherForwardsToolParts(t *testing.T) {
 		w.Header().Set("content-type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		frames := []string{
-			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_1","type":"tool","tool":"bash","state":{"status":"running","input":{"command":"ls"}}}}}`,
-			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_1","type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"main.go"}}}}`,
+			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_1",` +
+				`"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"ls"}}}}}`,
+			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_1",` +
+				`"type":"tool","tool":"bash","state":{"status":"completed",` +
+				`"input":{"command":"ls"},"output":"main.go"}}}}`,
 		}
 		for _, f := range frames {
 			fmt.Fprint(w, "data: "+f+"\n\n")
@@ -326,10 +329,13 @@ func TestServerLauncherSeparatesReasoningFromReply(t *testing.T) {
 
 		frames := []string{
 			// The reasoning part announces its type before any delta refers to it.
-			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_r","type":"reasoning","text":""}}}`,
-			`{"type":"message.part.delta","properties":{"sessionID":"ses_test","partID":"prt_r","field":"text","delta":"I should say ONE"}}`,
+			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_r",` +
+				`"type":"reasoning","text":""}}}`,
+			`{"type":"message.part.delta","properties":{"sessionID":"ses_test","partID":"prt_r",` +
+				`"field":"text","delta":"I should say ONE"}}`,
 			// The reply part does the same, then streams its own text.
-			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_t","type":"text","text":""}}}`,
+			`{"type":"message.part.updated","properties":{"sessionID":"ses_test","part":{"id":"prt_t",` +
+				`"type":"text","text":""}}}`,
 			`{"type":"message.part.delta","properties":{"sessionID":"ses_test","partID":"prt_t","field":"text","delta":"ONE"}}`,
 		}
 
@@ -488,7 +494,8 @@ func TestServerLauncherStopsReportingBusyWhenStreamEnds(t *testing.T) {
 	mux.HandleFunc("/event", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "text/event-stream")
 
-		fmt.Fprint(w, "data: "+`{"type":"session.status","properties":{"sessionID":"ses_test","status":{"type":"busy"}}}`+"\n\n")
+		fmt.Fprint(w, "data: "+`{"type":"session.status","properties":`+
+			`{"sessionID":"ses_test","status":{"type":"busy"}}}`+"\n\n")
 
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()

@@ -237,7 +237,8 @@ func TestStreamJSONStructuredOutput(t *testing.T) {
 
 func TestStreamJSONToolResultCarriesOutput(t *testing.T) {
 	stringContent := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}}`
-	blockContent := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"line1"},{"type":"text","text":"line2"}]}]}}`
+	blockContent := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2",` +
+		`"content":[{"type":"text","text":"line1"},{"type":"text","text":"line2"}]}]}}`
 
 	p := parser.NewStreamJSON()
 	evs := collect(t, p, stringContent)

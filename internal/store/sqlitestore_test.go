@@ -131,7 +131,8 @@ func TestSQLiteStoreVersions(t *testing.T) {
 	}
 
 	// A stale expected version must be rejected.
-	if _, err := s.Update(ctx, &taskstore.UpdateRequest{Task: task, PrevVersion: 1}); !errors.Is(err, taskstore.ErrConcurrentModification) {
+	req := &taskstore.UpdateRequest{Task: task, PrevVersion: 1}
+	if _, err := s.Update(ctx, req); !errors.Is(err, taskstore.ErrConcurrentModification) {
 		t.Fatalf("stale Update err = %v, want ErrConcurrentModification", err)
 	}
 

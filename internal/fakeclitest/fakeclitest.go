@@ -55,7 +55,7 @@ func build() {
 	cmd := exec.Command("go", "build", "-o", out,
 		"github.com/jiaweisky/harbor/internal/fakecli")
 	if b, err := cmd.CombinedOutput(); err != nil {
-		buildErr = fmt.Errorf("%v: %s", err, b)
+		buildErr = fmt.Errorf("%w: %s", err, b)
 		return
 	}
 	built = out

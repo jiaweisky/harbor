@@ -52,7 +52,8 @@ func (f *fakeServer) handler() http.Handler {
 	mux.HandleFunc("/api/v1/runs/run-1/stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "text/event-stream")
 		_, _ = w.Write([]byte("event: message\n" +
-			`data: {"status":"completed","content":{"markdown":"pong"},"agent":{"sessionId":"ses_x","toolCalls":[{"name":"Write","file":"a.txt"}]}}` + "\n\n"))
+			`data: {"status":"completed","content":{"markdown":"pong"},"agent":{"sessionId":"ses_x",` +
+			`"toolCalls":[{"name":"Write","file":"a.txt"}]}}` + "\n\n"))
 		_, _ = w.Write([]byte("event: done\ndata: {}\n\n"))
 	})
 	mux.HandleFunc("/api/v1/runs/run-1/cancel", func(w http.ResponseWriter, _ *http.Request) {
