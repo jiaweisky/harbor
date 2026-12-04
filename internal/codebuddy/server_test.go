@@ -3,6 +3,7 @@ package codebuddy_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -185,33 +186,40 @@ func TestServerLauncherTurn(t *testing.T) {
 // TestServerLauncherProbesRunActivity verifies the session reports itself busy
 // while the run is active, which is what keeps the executor from failing a
 // healthy run that emits nothing during a long tool.
-func TestServerLauncherProbesRunActivity(t *testing.T) {
-	var active atomic.Bool
-	active.Store(true)
-
+func TestServerLauncherReportsActivityFromStream(t *testing.T) {
 	release := make(chan struct{})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/runs", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{"runId":"run-7","status":"accepted"}}`))
 	})
-	mux.HandleFunc("/api/v1/runs/run-7", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-CodeBuddy-Request") != "1" {
-			http.Error(w, "missing csrf header", http.StatusBadRequest)
+	mux.HandleFunc("/api/v1/runs/run-7/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
 
-			return
+		// The run starts accepted, streams a chunk, then completes. Those are the
+		// only statuses this API publishes; the probe repeats them.
+		frames := []string{
+			"event: message\ndata: {\"status\":\"accepted\"}\n\n",
+			"event: message\ndata: {\"status\":\"streaming\",\"content\":{\"chunk\":\"hi\"}}\n\n",
 		}
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": map[string]any{"runId": "run-7", "active": active.Load()},
-		})
-	})
-	mux.HandleFunc("/api/v1/runs/run-7/stream", func(w http.ResponseWriter, r *http.Request) {
-		// Hold the stream open until the test ends, like a long tool.
+		for _, f := range frames {
+			if _, err := io.WriteString(w, f); err != nil {
+				return
+			}
+
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+		}
+
 		select {
 		case <-r.Context().Done():
 		case <-release:
 		}
+
+		_, _ = io.WriteString(w, "event: message\ndata: {\"status\":\"completed\",\"content\":{\"markdown\":\"hi\"}}\n\n")
+		_, _ = io.WriteString(w, "event: done\ndata: {}\n\n")
 	})
 
 	srv := httptest.NewServer(mux)
@@ -219,7 +227,9 @@ func TestServerLauncherProbesRunActivity(t *testing.T) {
 
 	// Deferred after srv.Close so it runs first: the blocked stream returns and
 	// the server can shut down.
-	defer close(release)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
 
 	ln := codebuddy.NewServerLauncher(context.Background(), codebuddy.Config{
 		Name: "cb", Binary: "codebuddy", BaseURL: srv.URL,
@@ -238,24 +248,34 @@ func TestServerLauncherProbesRunActivity(t *testing.T) {
 		t.Fatal("the codebuddy server session must report its activity")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if busy, known := reporter.Busy(context.Background()); known && busy {
+	// Accepted and streaming both mean the run is in progress.
+	busySeen := time.Now().Add(2 * time.Second)
+	for time.Now().Before(busySeen) {
+		if busy, _ := reporter.Busy(context.Background()); busy {
 			break
 		}
 
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	if busy, known := reporter.Busy(context.Background()); !known || !busy {
-		t.Fatalf("busy=%v known=%v, want true/true while the run is active", busy, known)
+		t.Fatalf("busy=%v known=%v, want true/true while the run is accepted or streaming", busy, known)
 	}
 
-	active.Store(false)
+	// Completing the run ends it, and the probe follows the stream.
+	unblock()
 
-	if busy, known := reporter.Busy(context.Background()); !known || busy {
-		t.Fatalf("busy=%v known=%v, want false/true once the run is no longer active", busy, known)
+	idleSeen := time.Now().Add(3 * time.Second)
+	for time.Now().Before(idleSeen) {
+		if busy, _ := reporter.Busy(context.Background()); !busy {
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
+
+	busy, known := reporter.Busy(context.Background())
+	t.Fatalf("busy=%v known=%v, want false once the run completes", busy, known)
 }
 
 // TestACPBusyProbesServerStatus verifies the ACP-over-HTTP liveness probe reads

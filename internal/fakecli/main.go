@@ -409,17 +409,19 @@ func codexAppServerMain() {
 			respond(line, `{"userAgent":"fake"}`)
 		case "thread/start":
 			respond(line, `{"thread":{"id":"th_1"}}`)
-		case "thread/turns/list":
-			// FAKE_TURN_STATUS lets a test assert on turn liveness: the default
-			// matches a finished turn, and "inProgress" mimics a long tool when
-			// the event stream is silent.
-			status := os.Getenv("FAKE_TURN_STATUS")
-			if status == "" {
-				status = "completed"
-			}
-			respond(line, `{"data":[{"id":"tu_1","status":"`+status+`"}]}`)
 		case "turn/start":
 			respond(line, `{"turn":{"id":"tu_1"}}`)
+			// A turn is bounded by its own lifecycle notifications, so announce
+			// the start. FAKE_TURN_HOLD keeps the turn open, like a long tool
+			// that emits nothing while it runs.
+			emit(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th_1","turn":{"id":"tu_1","status":"inProgress"}}}`)
+
+			if hold := os.Getenv("FAKE_TURN_HOLD"); hold != "" {
+				if d, err := time.ParseDuration(hold); err == nil {
+					time.Sleep(d)
+				}
+			}
+
 			if os.Getenv("FAKE_ITEMS") == "1" {
 				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1","item":{"type":"reasoning","text":"thinking"}}}`)
 				emit(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th_1","item":{"type":"command_execution","command":"ls"}}}`)

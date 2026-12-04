@@ -236,6 +236,16 @@ func (c *conn) thread(ctx context.Context, resumeID, cwd string) (string, error)
 // Notification routes a server notification to the owning session.
 func (c *conn) Notification(method string, params json.RawMessage) {
 	switch method {
+	case "turn/started":
+		var p struct {
+			ThreadID string `json:"threadId"`
+		}
+
+		if json.Unmarshal(params, &p) == nil {
+			if s := c.session(p.ThreadID); s != nil {
+				s.busy.Store(true)
+			}
+		}
 	case "item/agentMessage/delta":
 		var p struct {
 			ThreadID string `json:"threadId"`
@@ -258,6 +268,7 @@ func (c *conn) Notification(method string, params json.RawMessage) {
 
 		if json.Unmarshal(params, &p) == nil {
 			if s := c.session(p.ThreadID); s != nil {
+				s.busy.Store(false)
 				s.deliverDone(p.Turn.Status, p.Turn.Error)
 			}
 		}
@@ -388,40 +399,26 @@ type appSession struct {
 	turnID string
 	cancel context.CancelFunc
 	closed atomic.Bool
+
+	// busy is the turn's state as the app-server reported it: turn/started
+	// begins it and turn/completed ends it. The activity probe repeats this
+	// rather than sampling the server, which cannot tell a long tool from a
+	// turn that died.
+	busy atomic.Bool
 }
 
 func (s *appSession) Events() <-chan agent.Event { return s.events }
 
-// Busy reports whether the turn is still progressing. The app-server records
-// each turn's status, and a turn stays "inProgress" for the whole run, including
-// a long shell command that emits no streamed output, so it distinguishes a
-// working turn from a wedged one where the event stream alone cannot.
-func (s *appSession) Busy(ctx context.Context) (bool, bool) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	res, err := s.conn.Conn.Request(ctx, "thread/turns/list", map[string]any{"threadId": s.threadID})
-	if err != nil {
-		return false, false
-	}
-
-	var out struct {
-		Data []struct {
-			Status string `json:"status"`
-		} `json:"data"`
-	}
-
-	if json.Unmarshal(res, &out) != nil {
-		return false, false
-	}
-
-	for _, turn := range out.Data {
-		if turn.Status == "inProgress" {
-			return true, true
-		}
-	}
-
-	return false, true
+// Busy reports whether the turn is still progressing.
+//
+// It answers from the turn lifecycle the app-server announces: turn/started
+// begins a turn and turn/completed ends it, and the same transition arrives
+// whether the turn is streaming, running a tool silently, or waiting. Sampling
+// the turn list instead would answer a different question — its status stays
+// "inProgress" for a turn whose process is gone — and would need a threshold to
+// resolve the difference.
+func (s *appSession) Busy(context.Context) (bool, bool) {
+	return s.busy.Load(), true
 }
 
 func (s *appSession) Send(context.Context, agent.Input) error { return agent.ErrUnsupported }

@@ -188,49 +188,23 @@ type serverSession struct {
 
 	streamed atomic.Bool // streaming chunks were seen; the final full text is skipped
 
-	// base, runID and http address this run for the activity probe.
-	base  string
-	runID string
-	http  *http.Client
+	// busy is the run's state as the stream reported it: the first message is
+	// “accepted”, then “streaming” per model delta, and the run ends with
+	// “completed”, “error” or the stream closing.
+	busy atomic.Bool
 }
 
-// Busy reports whether the run is still progressing. The runs API exposes an
-// `active` flag that stays true for the whole run, including a long tool that
-// emits nothing on the event stream, so it distinguishes a working run from a
-// wedged one where the stream alone cannot.
-func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
-	if s.base == "" || s.runID == "" {
-		return false, false
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/api/v1/runs/"+s.runID, nil)
-	if err != nil {
-		return false, false
-	}
-
-	req.Header.Set(csrfHeader, "1")
-
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return false, false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return false, false
-	}
-
-	var out struct {
-		Data struct {
-			Active bool `json:"active"`
-		} `json:"data"`
-	}
-
-	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil {
-		return false, false
-	}
-
-	return out.Data.Active, true
+// Busy reports whether the run is still progressing, from the status the stream
+// last reported.
+//
+// The runs API publishes four statuses — accepted, streaming, completed, error —
+// and no event while a tool runs, because a status is produced from model output
+// and a tool produces none. That is a limit of this API, not of the reading: a run
+// in a long tool is silent exactly like a run that died, so this probe can only
+// report the last state the server asserted, and the run's own total timeout is
+// what bounds it.
+func (s *serverSession) Busy(context.Context) (bool, bool) {
+	return s.busy.Load(), true
 }
 
 // messageEvent is the payload of a `message` server-sent event. A streaming
@@ -265,9 +239,8 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 		return
 	}
 
-	s.base = base
-	s.runID = runID
-	s.http = l.client
+	// The run is in progress until the stream reports otherwise.
+	s.busy.Store(true)
 
 	s.SetAbort(func() { l.cancelRun(base, runID) })
 
@@ -348,6 +321,10 @@ func (s *serverSession) handleEvent(event, data string) (sawText, done bool, err
 		if m.Status == "failed" || m.Status == "error" {
 			return false, false, errors.New("codebuddy server: run failed")
 		}
+
+		// Every status the stream carries moves the run along; record it so the
+		// activity probe repeats what the server said rather than sampling.
+		s.busy.Store(m.Status != "completed")
 
 		// Streaming chunks carry the reply incrementally; once they were seen,
 		// the final full text would duplicate them and is skipped.

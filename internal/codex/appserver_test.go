@@ -51,9 +51,10 @@ func TestAppServerReportsTurnActivity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// The fake holds the turn open, like a long tool that emits nothing.
 	ln := codex.NewServerLauncher(ctx, codex.Config{
 		Name: "cx", Binary: writeFake(t), Auth: cli.Unverified(),
-		Env: []string{"FAKE_ITEMS=1", "FAKE_TURN_STATUS=inProgress"},
+		Env: []string{"FAKE_ITEMS=1", "FAKE_TURN_HOLD=3s"},
 	})
 	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
 	if err != nil {
