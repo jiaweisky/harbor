@@ -379,13 +379,11 @@ func TestServerLauncherSeparatesReasoningFromReply(t *testing.T) {
 	}
 }
 
-// TestServerLauncherProbesSessionActivity verifies the session reports itself busy
-// while a part is still running, which is what keeps the executor from failing a
-// healthy turn that emits nothing during a long tool.
-func TestServerLauncherProbesSessionActivity(t *testing.T) {
-	var partStatus atomic.Value
-	partStatus.Store("running")
-
+// TestServerLauncherReportsActivityFromStream verifies the session's activity comes
+// from the state transitions the server sends, not from sampling its status.
+// A long tool emits nothing for minutes and is working, so only the server's own
+// busy/idle transition separates it from a dead turn.
+func TestServerLauncherReportsActivityFromStream(t *testing.T) {
 	release := make(chan struct{})
 
 	mux := http.NewServeMux()
@@ -393,23 +391,29 @@ func TestServerLauncherProbesSessionActivity(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ses_test"})
 	})
 	mux.HandleFunc("/session/ses_test/message", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"parts": []map[string]any{
-					{"state": map[string]any{"status": "completed"}},
-					{"state": map[string]any{"status": partStatus.Load()}},
-				}},
-			})
-
-			return
-		}
-
-		// The prompt stays open until the test ends, like a long tool, then
-		// returns so the server can shut down.
+		// The prompt stays open until the test ends, like a long tool.
 		select {
 		case <-r.Context().Done():
 		case <-release:
 		}
+	})
+	// The event stream reports the turn's state transitions.
+	mux.HandleFunc("/event", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		for _, status := range []string{"busy", "busy", "idle"} {
+			fmt.Fprintf(w, "data: %s\n\n",
+				`{"type":"session.status","properties":{"sessionID":"ses_test","status":{"type":"`+status+`"}}}`)
+
+			if flusher != nil {
+				flusher.Flush()
+			}
+
+			time.Sleep(30 * time.Millisecond)
+		}
+
+		<-r.Context().Done()
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -435,25 +439,95 @@ func TestServerLauncherProbesSessionActivity(t *testing.T) {
 		t.Fatal("the opencode server session must report its activity")
 	}
 
-	// Wait for the session id to be learned before probing.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if busy, known := reporter.Busy(context.Background()); known && busy {
+	// The first transition arrives asynchronously, so wait for the stream to
+	// report busy before asserting on it.
+	busySeen := time.Now().Add(3 * time.Second)
+	for time.Now().Before(busySeen) {
+		if busy, _ := reporter.Busy(context.Background()); busy {
 			break
 		}
 
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	if busy, known := reporter.Busy(context.Background()); !known || !busy {
-		t.Fatalf("busy=%v known=%v, want true/true while a part is running", busy, known)
+		t.Fatalf("busy=%v known=%v, want true/true while the stream reports busy", busy, known)
 	}
 
-	partStatus.Store("completed")
+	// Then idle, which the stream reports last.
+	idleSeen := time.Now().Add(3 * time.Second)
+	for time.Now().Before(idleSeen) {
+		if busy, _ := reporter.Busy(context.Background()); !busy {
+			return
+		}
 
-	if busy, known := reporter.Busy(context.Background()); !known || busy {
-		t.Fatalf("busy=%v known=%v, want false/true once every part finished", busy, known)
+		time.Sleep(10 * time.Millisecond)
 	}
+
+	busy, known := reporter.Busy(context.Background())
+	t.Fatalf("busy=%v known=%v, want false once the stream reports idle", busy, known)
+}
+
+// TestServerLauncherStopsReportingBusyWhenStreamEnds verifies a lost subscription
+// does not leave the turn marked busy forever. The stream is the only source of
+// state transitions; once it ends none will arrive, and a turn that stayed busy
+// would never reach the idle policy.
+func TestServerLauncherStopsReportingBusyWhenStreamEnds(t *testing.T) {
+	release := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/session", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ses_test"})
+	})
+	mux.HandleFunc("/session/ses_test/message", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	mux.HandleFunc("/event", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+
+		fmt.Fprint(w, "data: "+`{"type":"session.status","properties":{"sessionID":"ses_test","status":{"type":"busy"}}}`+"\n\n")
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		// End the subscription, as a dropped connection would.
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Deferred after srv.Close so it runs first.
+	defer close(release)
+
+	ln := opencode.NewServerLauncher(context.Background(), opencode.Config{
+		Name: "oc", Binary: "opencode", BaseURL: srv.URL, Auth: cli.Unverified(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi", WorkDir: "/tmp/wd"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Cancel() }()
+
+	reporter := sess.(agent.ActivityReporter)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if busy, _ := reporter.Busy(context.Background()); !busy {
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	busy, known := reporter.Busy(context.Background())
+	t.Fatalf("busy=%v known=%v, want false after the stream ended", busy, known)
 }
 
 func TestServerLauncherSendsWorkDir(t *testing.T) {

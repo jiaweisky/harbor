@@ -9,12 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jiaweisky/harbor/internal/agent"
@@ -233,49 +234,6 @@ func (l *Launcher) abort(base, sid string) {
 	_ = l.post(ctx, base+"/session/"+sid+"/abort", map[string]any{}, nil)
 }
 
-// probeRunning reports whether any part of any message of the session is still
-// running. It reads the session's message list, which is the server's own
-// record of what the turn is doing, so it is authoritative where the event
-// stream is silent.
-func probeRunning(ctx context.Context, client *http.Client, url string) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return false, err
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("opencode server: session messages: %s", resp.Status)
-	}
-
-	var messages []struct {
-		Parts []struct {
-			State struct {
-				Status string `json:"status"`
-			} `json:"state"`
-		} `json:"parts"`
-	}
-
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&messages); err != nil {
-		return false, err
-	}
-
-	for _, m := range messages {
-		for _, p := range m.Parts {
-			if p.State.Status == "running" || p.State.Status == "pending" {
-				return true, nil
-			}
-		}
-	}
-
-	return false, nil
-}
-
 // absDir returns dir as an absolute path, or "" when it is empty so the server
 // keeps its own default working directory.
 func absDir(dir string) string {
@@ -310,30 +268,22 @@ func (l *Launcher) post(ctx context.Context, url string, body, out any) error {
 type serverSession struct {
 	*agent.ServerSession
 
-	// base, dir and sid address this turn for the activity probe. The server
-	// keeps one project instance per directory, so a probe without the
-	// directory would interrogate a different instance.
-	base string
-	dir  string
-	sid  string
-	http *http.Client
+	// busy is the turn's state as the server last reported it on the event
+	// stream. It is written by the stream reader and read by the activity probe,
+	// which is why it is atomic: the probe never samples the backend, it repeats
+	// what the backend already said.
+	busy atomic.Bool
 }
 
-// Busy reports whether the turn is still progressing, by asking the server what
-// the session's parts are doing. A long tool emits no events while it runs, so
-// the event stream alone cannot tell a working turn from a wedged one; a part
-// whose state is still running can.
-func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
-	if s.base == "" || s.sid == "" {
-		return false, false
-	}
-
-	running, err := probeRunning(ctx, s.http, s.base+"/session/"+s.sid+"/message"+directoryQuery(s.dir))
-	if err != nil {
-		return false, false
-	}
-
-	return running, true
+// Busy reports whether the turn is still progressing.
+//
+// It answers from the last state the server asserted on its event stream, not
+// from a sampled status object or from how long the turn has been quiet. A long
+// tool emits nothing for minutes and is working; a dead one says nothing more
+// either, so silence cannot separate them. The server's own transition does:
+// it announces busy when a turn starts and idle when it stops working.
+func (s *serverSession) Busy(context.Context) (bool, bool) {
+	return s.busy.Load(), true
 }
 
 // run performs the turn: create/reuse a session, stream the reply while the
@@ -359,18 +309,28 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 
 	s.SetAbort(func() { l.abort(base, sid) })
 
-	// Remember what the probes need: the turn is addressed by session id plus
-	// the directory that selects the server's project instance.
-	s.dir = dir
-	s.base = base
-	s.sid = sid
-	s.http = l.client
+	// A turn starts out busy: the prompt is about to be sent, and the server
+	// announces the real state on the stream. Defaulting to busy rather than
+	// idle means a transport hiccup at the start is not read as an instant
+	// completion.
+	s.busy.Store(true)
 
-	// Subscribe before prompting so no deltas are missed.
+	// Subscribe before prompting so no deltas are missed. The subscription is a
+	// separate request, so the prompt must wait for it to be established:
+	// otherwise the turn's first events are emitted before anything is listening
+	// and are lost, which also loses the state transition that says the turn
+	// started.
 	streamCtx, stopStream := context.WithCancel(ctx)
 	defer stopStream()
 	events := make(chan agent.Event, 64)
-	go l.streamEvents(streamCtx, base, dir, sid, s, events)
+	subscribed := make(chan struct{})
+	go l.streamEvents(streamCtx, base, dir, sid, s, events, subscribed)
+
+	select {
+	case <-subscribed:
+	case <-ctx.Done():
+		return
+	}
 
 	type replyResult struct {
 		text string
@@ -444,9 +404,14 @@ func (s *serverSession) drainEvents(events <-chan agent.Event) {
 // session: text and reasoning deltas, plus tool parts as tool calls and
 // results. It closes out when the stream ends or the context is canceled.
 func (l *Launcher) streamEvents(
-	ctx context.Context, base, dir, sid string, s *serverSession, out chan<- agent.Event,
+	ctx context.Context, base, dir, sid string, s *serverSession,
+	out chan<- agent.Event, subscribed chan<- struct{},
 ) {
 	defer close(out)
+	// Every return path must release the prompt: a subscription that never
+	// becomes ready would otherwise wait out the whole task timeout.
+	ready := sync.OnceFunc(func() { close(subscribed) })
+	defer ready()
 
 	// The directory selects the server's project instance; a subscription
 	// without it lands on a different instance and carries no events for this
@@ -467,6 +432,14 @@ func (l *Launcher) streamEvents(
 		return
 	}
 
+	ready()
+
+	// The subscription is the turn's only source of truth about its own state.
+	// Losing it means no further transition will arrive, so the last recorded
+	// state would stand forever; mark the turn as no longer progressing instead,
+	// which lets the idle policy fail it rather than hang.
+	defer s.busy.Store(false)
+
 	toolCalled := map[string]string{}
 	reasoningSeen := map[string]string{}
 
@@ -483,6 +456,16 @@ func (l *Launcher) streamEvents(
 
 		if ev.Properties.SessionID != sid {
 			return true
+		}
+
+		// The server reports the turn's own state transitions, which is what the
+		// activity probe repeats. Recording them here, where the events actually
+		// arrive, keeps the probe from having to sample the backend later.
+		switch ev.Type {
+		case "session.status":
+			s.busy.Store(ev.Properties.Status.Type != "idle")
+		case "session.idle":
+			s.busy.Store(false)
 		}
 
 		if ev.Type == "message.part.delta" {
@@ -601,11 +584,15 @@ func outputText(raw json.RawMessage) string {
 type sseEvent struct {
 	Type       string `json:"type"`
 	Properties struct {
-		SessionID string          `json:"sessionID"`
-		PartID    string          `json:"partID"`
-		Field     string          `json:"field"`
-		Delta     string          `json:"delta"`
-		Part      json.RawMessage `json:"part"`
+		SessionID string `json:"sessionID"`
+		PartID    string `json:"partID"`
+		Field     string `json:"field"`
+		Delta     string `json:"delta"`
+		// Status is the session's own state report, on session.status.
+		Status struct {
+			Type string `json:"type"`
+		} `json:"status"`
+		Part json.RawMessage `json:"part"`
 	} `json:"properties"`
 }
 
