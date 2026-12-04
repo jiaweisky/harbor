@@ -14,6 +14,13 @@ import (
 type StreamJSON struct {
 	sawDelta bool // a streamed text delta was seen; skip the duplicate full-message text
 	sawText  bool // text was emitted; suppress the result's final-text fallback
+
+	// sawToolCall and sawToolResult bracket a tool. A turn that issued a tool and
+	// has not seen its result is waiting on that tool, which is the one state
+	// where the stream is legitimately silent: a long command produces no output
+	// records between tool_use and tool_result.
+	sawToolCall   bool
+	sawToolResult bool
 }
 
 // NewStreamJSON creates a stateful stream-json parser.
@@ -50,6 +57,11 @@ func (p *StreamJSON) Parse(rec []byte, out func(agent.Event)) error {
 
 // Flush implements agent.Parser.
 func (p *StreamJSON) Flush(func(agent.Event)) error { return nil }
+
+// WorkingSilently implements agent.SilenceReporter. Between a tool_use and its
+// tool_result the CLI emits nothing, and a long command can stay there for
+// minutes; that silence is a running tool, not a stall.
+func (p *StreamJSON) WorkingSilently() bool { return !p.sawToolResult && p.sawToolCall }
 
 // parseStreamEvent handles an incremental delta: assistant text or extended
 // thinking. Forwarding thinking keeps a long reasoning phase visible (and an
@@ -99,6 +111,10 @@ func (p *StreamJSON) parseAssistant(rec []byte, out func(agent.Event)) {
 				out(agent.Event{Kind: agent.EventThinking, Text: text, Raw: rec})
 			}
 		case "tool_use":
+			// A new tool call means the turn is working, not that it finished
+			// waiting: the pending result is the new tool's.
+			p.sawToolCall = true
+			p.sawToolResult = false
 			out(agent.Event{Kind: agent.EventToolCall, Tool: b.name, ToolInput: b.input, Raw: rec})
 		}
 	}
@@ -110,6 +126,7 @@ func (p *StreamJSON) parseAssistant(rec []byte, out func(agent.Event)) {
 func (p *StreamJSON) parseUser(rec []byte, out func(agent.Event)) {
 	for _, b := range contentBlocks(rec) {
 		if b.typ == "tool_result" {
+			p.sawToolResult = true
 			out(agent.Event{Kind: agent.EventToolResult, Text: b.contentText, Raw: rec})
 		}
 	}

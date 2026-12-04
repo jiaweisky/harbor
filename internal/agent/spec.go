@@ -69,6 +69,17 @@ type Parser interface {
 	Flush(out func(Event)) error
 }
 
+// SilenceReporter is implemented by a Parser that can explain a gap in its own
+// output. A structured stream is legitimately silent while a tool runs: the
+// records for a tool's start and end bracket the command, and nothing is emitted
+// in between. Only the parser knows that the gap is a tool rather than a stall,
+// so the session forwards this to the executor's liveness check.
+type SilenceReporter interface {
+	// WorkingSilently reports whether the parser is between a tool's start and
+	// its result, which is the one state where silence is expected.
+	WorkingSilently() bool
+}
+
 // StreamGranularity describes how fine-grained output streaming is.
 type StreamGranularity int
 

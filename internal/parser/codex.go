@@ -13,7 +13,12 @@ import (
 //
 // Only a terminal `turn.failed` is reported as an error: the transient `error`
 // records codex emits while reconnecting are not failures.
-type Codex struct{}
+type Codex struct {
+	// runningTool is set by item.started for a tool item and cleared by its
+	// item.completed. codex emits nothing else while a command runs, so that
+	// bracket is the only evidence the turn is still working.
+	runningTool bool
+}
 
 // NewCodex creates a codex JSONL parser.
 func NewCodex() *Codex { return &Codex{} }
@@ -81,7 +86,14 @@ func (p *Codex) Parse(rec []byte, out func(agent.Event)) error {
 		out(agent.Event{Kind: agent.EventDone, Raw: rec})
 	case "turn.failed":
 		out(agent.Event{Kind: agent.EventError, Err: codexError(env.Error), Raw: rec})
+	case "item.started":
+		if env.Item != nil && isToolItem(env.Item.Type) {
+			p.runningTool = true
+		}
 	case "item.completed":
+		if env.Item != nil && isToolItem(env.Item.Type) {
+			p.runningTool = false
+		}
 		emitCodexItem(env.Item, rec, out)
 	}
 
@@ -90,6 +102,17 @@ func (p *Codex) Parse(rec []byte, out func(agent.Event)) error {
 
 // Flush implements agent.Parser.
 func (p *Codex) Flush(func(agent.Event)) error { return nil }
+
+// WorkingSilently implements agent.SilenceReporter. codex announces a tool with
+// item.started and reports it with item.completed; nothing is emitted in
+// between, so a long command is silent by design.
+func (p *Codex) WorkingSilently() bool { return p.runningTool }
+
+// isToolItem reports whether a codex item type runs a tool (as opposed to
+// producing text).
+func isToolItem(typ string) bool {
+	return typ == "command_execution" || typ == "file_change"
+}
 
 func emitCodexItem(item *codexItem, rec []byte, out func(agent.Event)) {
 	if item == nil {

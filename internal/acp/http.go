@@ -55,6 +55,12 @@ type HTTPConfig struct {
 	// endpoint is trusted forever. Only the CLI's adapter knows the health
 	// path; nil means the cached endpoint is reused as-is.
 	Healthy func(ctx context.Context, base string) bool
+	// ServerCapacity, when > 0, keeps one server per working directory instead
+	// of one server total. It is required for a CLI whose ACP session ignores
+	// cwd (codebuddy): otherwise every context runs in the directory the single
+	// server was started in, which voids worktree isolation. A CLI that honours
+	// cwd leaves it 0 and keeps the single shared server.
+	ServerCapacity int
 }
 
 // healthTimeout bounds the liveness probe made before a task reuses the cached
@@ -70,6 +76,13 @@ type HTTPLauncher struct {
 	endpoint agent.ServerEndpoint
 	client   *http.Client
 	turns    *agent.TurnLimiter
+
+	// pool keeps one server per working directory. codebuddy's ACP session/new
+	// ignores cwd, so a server serves every turn in the directory it was started
+	// in; keying the server by workdir is what keeps worktree isolation real.
+	// A launcher whose CLI honours cwd uses Capacity 0 (no pooling) and keeps its
+	// single shared server.
+	pool *agent.ServerPool
 }
 
 // NewHTTPLauncher builds an ACP-over-HTTP launcher.
@@ -78,12 +91,21 @@ func NewHTTPLauncher(cfg HTTPConfig) *HTTPLauncher {
 		cfg.Lifecycle = context.Background()
 	}
 
-	return &HTTPLauncher{
+	l := &HTTPLauncher{
 		cfg:    cfg,
-		runner: agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
+		runner: agent.NewRunner(cfg.ServerCapacity, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		client: &http.Client{},
 		turns:  agent.NewTurnLimiter(cfg.MaxConcurrent),
 	}
+
+	l.pool = agent.NewServerPool(agent.PoolConfig{
+		Capacity: cfg.ServerCapacity,
+		Spawn:    l.spawnFor,
+		Probe:    l.alive,
+		Stop:     func(dir string) { l.runner.Kill(agent.ServerTaskKey(cfg.Name, dir)) },
+	})
+
+	return l
 }
 
 func (l *HTTPLauncher) Name() string              { return l.cfg.Name }
@@ -108,7 +130,7 @@ func (l *HTTPLauncher) Start(ctx context.Context, req *agent.Request) (agent.Ses
 		return nil, err
 	}
 
-	raw, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
+	raw, releaseEndpoint, err := l.acquireEndpoint(ctx, req)
 	if err != nil {
 		l.turns.Release()
 
@@ -137,6 +159,7 @@ func (l *HTTPLauncher) Start(ctx context.Context, req *agent.Request) (agent.Ses
 	stop := sess.killFn()
 	sess.setKill(func() {
 		stop()
+		releaseEndpoint()
 		once.Do(l.turns.Release)
 	})
 
@@ -218,6 +241,49 @@ func (l *HTTPLauncher) establish(ctx context.Context, base, connID string, req *
 	s.startPrompt(ctx, sessionID, req.Prompt)
 
 	return s, nil
+}
+
+// acquireEndpoint returns the base URL to drive this turn and the function that
+// releases it when the turn ends.
+//
+// With ServerCapacity 0 the launcher keeps one server, as before. With it set,
+// the server is chosen by the request's working directory, so contexts in
+// different worktrees never share a process.
+func (l *HTTPLauncher) acquireEndpoint(ctx context.Context, req *agent.Request) (string, func(), error) {
+	if l.cfg.ServerCapacity <= 0 {
+		raw, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
+		if err != nil {
+			return "", nil, err
+		}
+
+		return raw, func() {}, nil
+	}
+
+	dir, err := absWorkDir(req.WorkDir)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return l.pool.Acquire(ctx, dir)
+}
+
+// spawnFor starts a server for dir, which codebuddy's ACP session ignores, so
+// the directory has to come from the process.
+func (l *HTTPLauncher) spawnFor(ctx context.Context, dir string) (string, error) {
+	inv := &agent.Invocation{
+		Bin:  l.cfg.Binary,
+		Args: append([]string(nil), l.cfg.Args...),
+		Dir:  dir,
+		Env:  append([]string(nil), l.cfg.Env...),
+	}
+
+	key := agent.ServerTaskKey(l.cfg.Name, dir)
+
+	// Drop any earlier instance first: the probe rejected it, so it must not
+	// keep a process slot or the port. Kill is a no-op when nothing is running.
+	l.runner.Kill(key)
+
+	return agent.SpawnServer(ctx, l.cfg.Lifecycle, l.runner, key, inv, serveStartTimeout)
 }
 
 // alive reports whether the server behind base still answers, so a server that

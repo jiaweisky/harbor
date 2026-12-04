@@ -379,6 +379,11 @@ func (s *session) startPrompt(ctx context.Context, sessionID, prompt string) {
 			s.conn.emitEvent(agent.Event{Kind: agent.EventUsage, Usage: u})
 		}
 
+		// Clear the flag before the link closes. Closing the channel is what
+		// tells the consumer the turn is over; if the flag outlived it even for
+		// a moment, a consumer that saw the close could still be told the turn
+		// was prompting, and the executor would keep a finished turn alive.
+		s.prompting.Store(false)
 		s.stopLink()
 	}()
 }

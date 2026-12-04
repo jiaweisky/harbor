@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -49,6 +51,10 @@ type Config struct {
 	// MaxConcurrent caps simultaneous turns. A server-backed CLI runs every turn
 	// in one process, so the runner's process semaphore never applies.
 	MaxConcurrent int
+	// ServerCapacity bounds how many workdir-scoped servers may exist at once.
+	// Zero derives it from MaxConcurrent: one server per concurrent turn is the
+	// most that can be in use, so that is the natural bound.
+	ServerCapacity int
 }
 
 // Launcher drives codebuddy through its HTTP server.
@@ -57,8 +63,14 @@ type Launcher struct {
 	runner    *agent.Runner
 	lifecycle context.Context
 	client    *http.Client
-	endpoint  agent.ServerEndpoint
 	turns     *agent.TurnLimiter
+
+	// pool keeps one server per working directory. codebuddy reads its working
+	// directory from the process, not the request: neither session/new's cwd nor
+	// the runs message body carries one. A single shared server would therefore
+	// run every context in the directory it was started in, which voids worktree
+	// isolation between contexts.
+	pool *agent.ServerPool
 }
 
 // NewServerLauncher builds a server launcher. lifecycle bounds a spawned server
@@ -68,20 +80,55 @@ func NewServerLauncher(lifecycle context.Context, cfg Config) *Launcher {
 		lifecycle = context.Background()
 	}
 
-	return &Launcher{
+	// The runner's process semaphore bounds processes, so a pool of N servers
+	// needs a semaphore of at least N: with the default of one, starting the
+	// second directory's server would block until the first exited.
+	l := &Launcher{
 		cfg:       cfg,
-		runner:    agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
+		runner:    agent.NewRunner(serverCapacity(cfg), cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		lifecycle: lifecycle,
 		client:    &http.Client{},
 		turns:     agent.NewTurnLimiter(cfg.MaxConcurrent),
 	}
+
+	l.pool = agent.NewServerPool(agent.PoolConfig{
+		Capacity: serverCapacity(cfg),
+		Spawn:    l.spawnFor,
+		Probe:    l.alive,
+		Stop:     func(dir string) { l.runner.Kill(agent.ServerTaskKey(cfg.Name, dir)) },
+	})
+
+	return l
+}
+
+// serverCapacity is how many workdir-scoped servers the launcher may hold. One
+// per possible concurrent turn is the most that can ever be in use at once.
+func serverCapacity(cfg Config) int {
+	if cfg.ServerCapacity > 0 {
+		return cfg.ServerCapacity
+	}
+
+	if cfg.MaxConcurrent > 0 {
+		return cfg.MaxConcurrent
+	}
+
+	return 1
 }
 
 func (l *Launcher) Name() string { return l.cfg.Name }
 
-// Capabilities describes the server mode: turn-level output (the runs stream
-// delivers the final message, not token deltas), with permissions handled by the
-// CLI's own configuration.
+// Capabilities describes the runs-API mode: turn-level output, with permissions
+// handled by the CLI's own configuration.
+//
+// Streaming is StreamTurn, not StreamToken, and that is a property of the API,
+// not a setting here. The runs stream's only incremental status is a
+// "streaming" message carrying content.chunk, and the server produces one only
+// when a model delta has the shape {type:"text_delta"}. Its SDK reports text as
+// output_text_delta, so that branch never runs: a turn is delivered as one
+// completed message no matter what Harbor asks for, including with
+// --include-partial-messages. The token-level transport is the ACP endpoint of
+// the same server (server_protocol: acp), which streams agent_message_chunk for
+// every token.
 func (l *Launcher) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		InputText:     true,
@@ -113,15 +160,34 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 		return nil, err
 	}
 
-	base, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
-	if err != nil {
-		l.turns.Release()
+	// A configured server_url is a single endpoint the operator owns: Harbor
+	// does not start it per directory, so it is used as-is for every workdir.
+	base := strings.TrimRight(l.cfg.BaseURL, "/")
 
-		return nil, err
+	// release drops the pool lease when the turn ends. With a configured
+	// endpoint there is no lease and nothing to release.
+	release := func() {}
+
+	if base == "" {
+		dir, err := absWorkDir(req.WorkDir)
+		if err != nil {
+			l.turns.Release()
+
+			return nil, err
+		}
+
+		base, release, err = l.pool.Acquire(ctx, dir)
+		if err != nil {
+			l.turns.Release()
+
+			return nil, err
+		}
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s := &serverSession{ServerSession: agent.NewServerSession(8, cancel)}
+	s.keepAlive = release
+
 	go func() {
 		defer l.turns.Release()
 
@@ -131,22 +197,34 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 	return s, nil
 }
 
-// spawn starts `codebuddy --serve` and waits for it to report its listening URL.
-// The server binds loopback and disables its own HTTP auth: Harbor already runs
-// the CLI as the same user, and the server is not exposed beyond localhost.
-func (l *Launcher) spawn(ctx context.Context) (string, error) {
+// absWorkDir returns an absolute working directory, falling back to the process
+// working directory when the request carries none. The pool is keyed by this
+// value, so "" and "." must not become two servers for the same directory.
+func absWorkDir(dir string) (string, error) {
+	if dir == "" {
+		return os.Getwd()
+	}
+
+	return filepath.Abs(dir)
+}
+
+// spawn starts a server for dir. codebuddy reads its working directory from the
+// process, so the directory is set on the process, not on the request.
+func (l *Launcher) spawnFor(ctx context.Context, dir string) (string, error) {
 	inv := &agent.Invocation{
 		Bin:  l.cfg.Binary,
 		Args: []string{"--serve", "--host", "127.0.0.1", "--auth", "none"},
+		Dir:  dir,
 		Env:  l.cfg.Env,
 	}
 
-	// Drop any earlier instance first: the probe rejected it, so it must not
-	// keep the runner's single slot or the port. Kill is a no-op when nothing is
-	// running.
-	l.runner.Kill(l.cfg.Name + ":server")
+	key := agent.ServerTaskKey(l.cfg.Name, dir)
 
-	return agent.SpawnServer(ctx, l.lifecycle, l.runner, l.cfg.Name+":server", inv, serverStartTimeout)
+	// Drop any earlier instance first: the probe rejected it, so it must not
+	// keep a process slot or the port. Kill is a no-op when nothing is running.
+	l.runner.Kill(key)
+
+	return agent.SpawnServer(ctx, l.lifecycle, l.runner, key, inv, serverStartTimeout)
 }
 
 // alive reports whether the server behind base still answers. A spawned server
@@ -288,6 +366,19 @@ type serverSession struct {
 	// on the caller's goroutine, so it is one pointer rather than three fields:
 	// a partially written set would send the probe to the wrong run.
 	ref atomic.Pointer[runRef]
+
+	// keepAlive releases the workdir's pool lease when the turn ends. The pool
+	// must not evict a server with a turn in flight, so the lease is held for
+	// exactly as long as the run.
+	keepAlive func()
+}
+
+// release drops the pool lease. It is idempotent through the pool's own once
+// guard, and nil-safe so a configured endpoint needs no lease.
+func (s *serverSession) release() {
+	if s.keepAlive != nil {
+		s.keepAlive()
+	}
 }
 
 // runRef is where a started run can be asked about: the server, the run id and
@@ -386,6 +477,10 @@ type messageEvent struct {
 // It owns the events channel's lifetime.
 func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *agent.Request) {
 	defer s.Close()
+
+	// The lease is dropped only after the run is over, so the pool never
+	// evicts the server this turn is talking to.
+	defer s.release()
 
 	conversationID := req.SessionID
 	if conversationID == "" {

@@ -90,6 +90,9 @@ func buildCodebuddy(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error)
 				headers := http.Header{"X-CodeBuddy-Request": {"1"}}
 				cfg.Busy = codebuddy.ACPBusy(headers)
 				cfg.Healthy = codebuddy.Healthy(headers)
+				// codebuddy's session/new ignores cwd, so its server has to be
+				// per workdir or every context would run in one tree.
+				cfg.ServerCapacity = serverCapacity(ac.Limits.MaxConcurrent)
 			}
 
 			return acp.NewHTTPLauncher(cfg), nil
@@ -99,7 +102,8 @@ func buildCodebuddy(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error)
 			Env: envSlice(ac.Env), InheritEnv: opts.InheritEnv, CLIHome: opts.CLIHome,
 			Container: opts.Container, Runtime: opts.Runtime, Auth: authenticator(ac),
 			VersionArgs: profileVersionArgs(ac), VersionOverride: ac.CLIVersion,
-			MaxConcurrent: ac.Limits.MaxConcurrent,
+			MaxConcurrent:  ac.Limits.MaxConcurrent,
+			ServerCapacity: serverCapacity(ac.Limits.MaxConcurrent),
 		}), nil
 	default:
 		return nil, cli.ErrUnhandled
@@ -119,6 +123,16 @@ func buildCodex(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error) {
 		VersionArgs: profileVersionArgs(ac), VersionOverride: ac.CLIVersion,
 		MaxConcurrent: ac.Limits.MaxConcurrent,
 	}), nil
+}
+
+// serverCapacity is how many workdir-scoped servers an agent may hold. One per
+// possible concurrent turn is the most that can be in use at once.
+func serverCapacity(maxConcurrent int) int {
+	if maxConcurrent > 0 {
+		return maxConcurrent
+	}
+
+	return 1
 }
 
 // profileVersionArgs returns the version flag(s) for a known CLI, for the

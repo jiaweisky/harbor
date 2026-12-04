@@ -129,11 +129,22 @@ func (l *HeadlessLauncher) Start(ctx context.Context, req *Request) (Session, er
 	}
 
 	return &lineSession{
-		events: events,
-		stdin:  l.runner.Stdin(TaskIDFrom(ctx)),
-		duplex: l.caps.InputRequiredResume,
-		kill:   func() { l.runner.Kill(TaskIDFrom(ctx)) },
+		events:  events,
+		stdin:   l.runner.Stdin(TaskIDFrom(ctx)),
+		duplex:  l.caps.InputRequiredResume,
+		kill:    func() { l.runner.Kill(TaskIDFrom(ctx)) },
+		silence: silenceReporter(p),
 	}, nil
+}
+
+// silenceReporter reports the parser's own answer to "is this gap a tool?", or
+// nil when the parser cannot say.
+func silenceReporter(p Parser) SilenceReporter {
+	if r, ok := p.(SilenceReporter); ok {
+		return r
+	}
+
+	return nil
 }
 
 type lineSession struct {
@@ -142,9 +153,25 @@ type lineSession struct {
 	duplex   bool
 	kill     func()
 	canceled atomic.Bool
+
+	// silence lets the executor keep a turn alive across the gap a tool
+	// produces. A structured stream emits nothing between a tool's start and its
+	// result, so without this a long command looks like a stalled turn.
+	silence SilenceReporter
 }
 
 func (s *lineSession) Events() <-chan Event { return s.events }
+
+// Busy implements ActivityReporter. A turn whose parser is waiting on a tool is
+// progressing by definition: the records that bracket the tool say it is
+// running, and its output arrives when it exits.
+func (s *lineSession) Busy(context.Context) (bool, bool) {
+	if s.silence == nil {
+		return false, false
+	}
+
+	return s.silence.WorkingSilently(), true
+}
 
 func (s *lineSession) Send(_ context.Context, in Input) error {
 	if !s.duplex || s.stdin == nil {
