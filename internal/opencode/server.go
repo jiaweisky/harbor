@@ -9,7 +9,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,8 +20,12 @@ import (
 	"github.com/jiaweisky/harbor/internal/sandbox"
 )
 
-// serverStartTimeout bounds how long to wait for a spawned server to listen.
-const serverStartTimeout = 20 * time.Second
+const (
+	// serverStartTimeout bounds how long to wait for a spawned server to listen.
+	serverStartTimeout = 20 * time.Second
+	// healthTimeout bounds the liveness probe before a task spawns a new server.
+	healthTimeout = 3 * time.Second
+)
 
 // Config configures an opencode server launcher.
 type Config struct {
@@ -33,6 +40,10 @@ type Config struct {
 	Auth            agent.Authenticator
 	VersionArgs     []string
 	VersionOverride string
+	// MaxConcurrent caps simultaneous turns (<=0 unbounded). Server mode keeps
+	// one process alive, so the runner's process semaphore never applies here and
+	// the cap has to be enforced per turn instead.
+	MaxConcurrent int
 }
 
 // Launcher drives opencode through its HTTP server.
@@ -42,6 +53,7 @@ type Launcher struct {
 	lifecycle context.Context
 	client    *http.Client
 	endpoint  agent.ServerEndpoint
+	turns     chan struct{} // nil when MaxConcurrent <= 0
 }
 
 // NewServerLauncher builds a server launcher. lifecycle bounds a spawned server
@@ -51,12 +63,17 @@ func NewServerLauncher(lifecycle context.Context, cfg Config) *Launcher {
 		lifecycle = context.Background()
 	}
 
-	return &Launcher{
+	l := &Launcher{
 		cfg:       cfg,
 		runner:    agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		lifecycle: lifecycle,
 		client:    &http.Client{},
 	}
+	if cfg.MaxConcurrent > 0 {
+		l.turns = make(chan struct{}, cfg.MaxConcurrent)
+	}
+
+	return l
 }
 
 func (l *Launcher) Name() string { return l.cfg.Name }
@@ -89,16 +106,84 @@ func (l *Launcher) Probe(ctx context.Context) agent.Info {
 // Start runs one prompt against the server. It reuses the request's CLI session
 // when set, otherwise creates a new opencode session and reports its id.
 func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session, error) {
-	base, err := l.endpoint.URL(ctx, l.cfg.BaseURL, l.spawn)
+	if err := l.acquire(ctx); err != nil {
+		return nil, err
+	}
+
+	base, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
 	if err != nil {
+		l.release()
+
 		return nil, err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s := &serverSession{ServerSession: agent.NewServerSession(8, cancel)}
-	go s.run(runCtx, l, base, req)
+	go func() {
+		defer l.release()
+		s.run(runCtx, l, base, req)
+	}()
 
 	return s, nil
+}
+
+// acquire takes a turn slot, blocking until one is free or ctx ends.
+func (l *Launcher) acquire(ctx context.Context) error {
+	if l.turns == nil {
+		return nil
+	}
+
+	select {
+	case l.turns <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// release frees a turn slot taken by acquire.
+func (l *Launcher) release() {
+	if l.turns == nil {
+		return
+	}
+
+	select {
+	case <-l.turns:
+	default:
+	}
+}
+
+// alive reports whether the server behind base still answers. A spawned server
+// that died or wedged is replaced instead of failing every task until Harbor
+// restarts; a configured BaseURL is never replaced because Harbor does not own
+// that process.
+func (l *Launcher) alive(ctx context.Context, base string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+"/global/health", nil)
+	if err != nil {
+		return false
+	}
+
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	var health struct {
+		Healthy bool `json:"healthy"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<12)).Decode(&health) != nil {
+		return false
+	}
+
+	return health.Healthy
 }
 
 // spawn starts `opencode serve` and waits for it to report its listening URL.
@@ -108,6 +193,11 @@ func (l *Launcher) spawn(ctx context.Context) (string, error) {
 		Args: []string{"serve", "--hostname", "127.0.0.1", "--port", "0"},
 		Env:  l.cfg.Env,
 	}
+
+	// Drop any earlier instance first: a probe rejected it as unhealthy, so it
+	// must not keep the runner's single slot or the port. Kill is a no-op when
+	// nothing is running.
+	l.runner.Kill(l.cfg.Name + ":server")
 
 	return agent.SpawnServer(ctx, l.lifecycle, l.runner, l.cfg.Name+":server", inv, serverStartTimeout)
 }
@@ -128,10 +218,13 @@ type messageResponse struct {
 	Parts []messagePart `json:"parts"`
 }
 
-// createSession creates a new opencode session and returns its id.
-func (l *Launcher) createSession(ctx context.Context, base string) (string, error) {
+// createSession creates a new opencode session for dir and returns its id. The
+// server process does not run in the agent's workdir, so the directory must be
+// passed per session; the server then runs that session's tools there and keeps
+// the choice for later prompts of the same session.
+func (l *Launcher) createSession(ctx context.Context, base, dir string) (string, error) {
 	var s sessionResponse
-	if err := l.post(ctx, base+"/session", map[string]any{}, &s); err != nil {
+	if err := l.post(ctx, base+"/session"+directoryQuery(dir), map[string]any{}, &s); err != nil {
 		return "", err
 	}
 
@@ -168,6 +261,31 @@ func (l *Launcher) abort(base, sid string) {
 	_ = l.post(ctx, base+"/session/"+sid+"/abort", map[string]any{}, nil)
 }
 
+// absDir returns dir as an absolute path, or "" when it is empty so the server
+// keeps its own default working directory.
+func absDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+
+	return dir
+}
+
+// directoryQuery renders the optional directory selector for a server request.
+// The empty string keeps the URL untouched so a server configured to run in the
+// agent's workdir behaves exactly as before.
+func directoryQuery(dir string) string {
+	if dir == "" {
+		return ""
+	}
+
+	return "?directory=" + url.QueryEscape(dir)
+}
+
 // post sends a JSON request and decodes a JSON response into out.
 func (l *Launcher) post(ctx context.Context, url string, body, out any) error {
 	return agent.PostJSON(ctx, l.client, url, "opencode server", nil, body, out)
@@ -185,9 +303,11 @@ type serverSession struct {
 func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *agent.Request) {
 	defer s.Close()
 
+	dir := absDir(req.WorkDir)
+
 	sid := req.SessionID
 	if sid == "" {
-		id, err := l.createSession(ctx, base)
+		id, err := l.createSession(ctx, base, dir)
 		if err != nil {
 			s.EmitError(ctx, err)
 			return

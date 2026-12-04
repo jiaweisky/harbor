@@ -45,6 +45,7 @@ func buildOpencode(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error) 
 			Env: envSlice(ac.Env), InheritEnv: opts.InheritEnv, CLIHome: opts.CLIHome,
 			Container: opts.Container, Runtime: opts.Runtime, Auth: authenticator(ac),
 			VersionArgs: profileVersionArgs(ac), VersionOverride: ac.CLIVersion,
+			MaxConcurrent: ac.Limits.MaxConcurrent,
 		}), nil
 	default:
 		return nil, cli.ErrUnhandled

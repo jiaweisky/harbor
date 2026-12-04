@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,6 +187,145 @@ func TestServerLauncherForwardsToolParts(t *testing.T) {
 		evs[3].Kind != agent.EventTextDelta || evs[3].Text != "done" ||
 		evs[4].Kind != agent.EventDone {
 		t.Fatalf("events = %+v, want session, tool call, tool result, reply text, done", evs)
+	}
+}
+
+// TestServerLauncherKeepsConfiguredServer verifies the liveness probe never
+// replaces a server Harbor does not own: BaseURL points at a process Harbor did
+// not spawn, so respawning would be wrong (and there is nothing to kill).
+func TestServerLauncherKeepsConfiguredServer(t *testing.T) {
+	var healthCalls int32
+	var creates int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/global/health", func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&healthCalls, 1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	})
+	mux.HandleFunc("/session", func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&creates, 1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ses_test"})
+	})
+	mux.HandleFunc("/session/ses_test/message", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"parts": []map[string]any{{"type": "text", "text": "ok"}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ln := opencode.NewServerLauncher(context.Background(), opencode.Config{
+		Name: "oc", Binary: "opencode", BaseURL: srv.URL, Auth: cli.Unverified(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	drain(sess)
+
+	if atomic.LoadInt32(&creates) != 1 {
+		t.Fatalf("creates = %d, want 1", atomic.LoadInt32(&creates))
+	}
+	if atomic.LoadInt32(&healthCalls) != 0 {
+		t.Fatalf("healthCalls = %d, want 0 for a configured server", atomic.LoadInt32(&healthCalls))
+	}
+}
+
+// TestServerLauncherCapsConcurrentTurns verifies MaxConcurrent bounds simultaneous
+// turns in server mode: the process is long-lived, so the runner's process
+// semaphore never applies and the cap must be enforced per turn.
+func TestServerLauncherCapsConcurrentTurns(t *testing.T) {
+	release := make(chan struct{})
+	var inFlight, peak int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/session", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ses_test"})
+	})
+	mux.HandleFunc("/session/ses_test/message", func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&inFlight, 1)
+		for {
+			cur := atomic.LoadInt32(&peak)
+			if n <= cur || atomic.CompareAndSwapInt32(&peak, cur, n) {
+				break
+			}
+		}
+		<-release
+		atomic.AddInt32(&inFlight, -1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"parts": []map[string]any{{"type": "text", "text": "ok"}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ln := opencode.NewServerLauncher(context.Background(), opencode.Config{
+		Name: "oc", Binary: "opencode", BaseURL: srv.URL, Auth: cli.Unverified(), MaxConcurrent: 2,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			// Start blocks while the turn slots are taken, so it must run in the
+			// goroutine too.
+			sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+			if err != nil {
+				return
+			}
+
+			drain(sess)
+		}()
+
+		// Give the first turns time to reach the server before queuing the rest.
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	close(release)
+	wg.Wait()
+
+	if got := atomic.LoadInt32(&peak); got > 2 {
+		t.Fatalf("peak simultaneous turns = %d, want <= 2", got)
+	}
+}
+
+func TestServerLauncherSendsWorkDir(t *testing.T) {
+	var got []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.URL.Query().Get("directory"))
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ses_test"})
+	})
+	mux.HandleFunc("/session/ses_test/message", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"parts": []map[string]any{{"type": "text", "text": "ok"}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ln := opencode.NewServerLauncher(context.Background(), opencode.Config{
+		Name: "oc", Binary: "opencode", BaseURL: srv.URL, Auth: cli.Unverified(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi", WorkDir: "/tmp/some workdir"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	drain(sess)
+
+	if len(got) != 1 || got[0] != "/tmp/some workdir" {
+		t.Fatalf("session directories = %q, want the request workdir", got)
 	}
 }
 

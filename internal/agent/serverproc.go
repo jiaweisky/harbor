@@ -20,16 +20,33 @@ type ServerEndpoint struct {
 func (e *ServerEndpoint) URL(
 	ctx context.Context, configured string, spawn func(context.Context) (string, error),
 ) (string, error) {
+	return e.URLProbed(ctx, configured, spawn, nil)
+}
+
+// URLProbed is URL plus a liveness check. When probe is non-nil and rejects the
+// cached base, the cache is dropped and the server is spawned again, so a server
+// that died or wedged does not poison every later task until Harbor restarts.
+// A configured base is never respawned: Harbor does not own that process, so it
+// is returned as-is. The lock is held across probe and spawn, so concurrent
+// callers share one replacement instead of starting several.
+func (e *ServerEndpoint) URLProbed(
+	ctx context.Context, configured string, spawn func(context.Context) (string, error),
+	probe func(context.Context, string) bool,
+) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	if e.baseURL != "" {
-		return e.baseURL, nil
-	}
 
 	if configured != "" {
 		e.baseURL = strings.TrimRight(configured, "/")
 		return e.baseURL, nil
+	}
+
+	if e.baseURL != "" {
+		if probe == nil || probe(ctx, e.baseURL) {
+			return e.baseURL, nil
+		}
+
+		e.baseURL = ""
 	}
 
 	base, err := spawn(ctx)
