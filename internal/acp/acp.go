@@ -114,7 +114,7 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 		return nil, err
 	}
 
-	s := &session{events: events, kill: func() { l.runner.Kill(taskID) }}
+	s := &session{events: events, killFunc: func() { l.runner.Kill(taskID) }}
 	c := &conn{Conn: jsonrpc.New(l.runner.Stdin(taskID)), s: s}
 	s.conn = c
 	c.SetHandler(c)
@@ -215,7 +215,7 @@ func handshake(ctx context.Context, c *conn, cwd, resumeID string) (string, erro
 type session struct {
 	conn         *conn
 	events       <-chan agent.Event
-	kill         func()
+	killFunc     func()
 	canceled     bool
 	cancelPrompt context.CancelFunc
 	mu           sync.Mutex
@@ -235,6 +235,35 @@ type session struct {
 }
 
 func (s *session) Events() <-chan agent.Event { return s.events }
+
+// killFn returns the teardown installed for the link. The launcher wraps it to
+// release its concurrency slot, and the prompt goroutine may call it at the same
+// moment a Cancel does, so both go through the lock.
+func (s *session) killFn() func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.killFunc
+}
+
+// setKill installs the teardown that ends the link.
+func (s *session) setKill(kill func()) {
+	s.mu.Lock()
+	s.killFunc = kill
+	s.mu.Unlock()
+}
+
+// stopLink tears the link down once. Reading and calling under one lock keeps a
+// concurrent replacement from sending the call to a stale closure.
+func (s *session) stopLink() {
+	s.mu.Lock()
+	kill := s.killFunc
+	s.mu.Unlock()
+
+	if kill != nil {
+		kill()
+	}
+}
 
 // Busy reports whether the turn is still progressing.
 //
@@ -285,7 +314,7 @@ func (s *session) Send(_ context.Context, in agent.Input) error {
 		outcome = map[string]any{"outcome": "selected", "optionId": in.Answer}
 	}
 
-	return s.conn.Conn.Respond(id, map[string]any{"outcome": outcome})
+	return s.conn.Respond(id, map[string]any{"outcome": outcome})
 }
 
 func (s *session) Cancel() error {
@@ -299,12 +328,10 @@ func (s *session) Cancel() error {
 	}
 
 	if sid := s.conn.sessionID(); sid != "" {
-		_ = s.conn.Conn.Notify("session/cancel", map[string]any{"sessionId": sid})
+		_ = s.conn.Notify("session/cancel", map[string]any{"sessionId": sid})
 	}
 
-	if s.kill != nil {
-		s.kill()
-	}
+	s.stopLink()
 
 	return nil
 }
@@ -352,9 +379,7 @@ func (s *session) startPrompt(ctx context.Context, sessionID, prompt string) {
 			s.conn.emitEvent(agent.Event{Kind: agent.EventUsage, Usage: u})
 		}
 
-		if s.kill != nil {
-			s.kill()
-		}
+		s.stopLink()
 	}()
 }
 
@@ -494,7 +519,7 @@ func (c *conn) Request(id json.RawMessage, method string, params json.RawMessage
 	case "session/request_permission":
 		var p permissionParams
 		if json.Unmarshal(params, &p) != nil {
-			_ = c.Conn.RespondError(id, codeInvalidParams, "invalid params")
+			_ = c.RespondError(id, codeInvalidParams, "invalid params")
 			return
 		}
 
@@ -502,7 +527,7 @@ func (c *conn) Request(id json.RawMessage, method string, params json.RawMessage
 	default:
 		// fs/* and terminal/* are not advertised, so the agent must not call
 		// them; answer with a method-not-found error for a clean failure.
-		_ = c.Conn.RespondError(id, codeMethodNotFound, "method not found: "+method)
+		_ = c.RespondError(id, codeMethodNotFound, "method not found: "+method)
 	}
 }
 

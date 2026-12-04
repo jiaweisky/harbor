@@ -125,11 +125,11 @@ func (l *HTTPLauncher) Start(ctx context.Context, req *agent.Request) (agent.Ses
 	// event channel, so releasing there avoids draining the stream the executor
 	// is reading.
 	var once sync.Once
-	stop := sess.kill
-	sess.kill = func() {
+	stop := sess.killFn()
+	sess.setKill(func() {
 		stop()
 		once.Do(l.turns.Release)
-	}
+	})
 
 	return sess, nil
 }
@@ -161,7 +161,7 @@ func (l *HTTPLauncher) establish(ctx context.Context, base, connID string, req *
 		})
 	}
 
-	s := &session{events: ch, kill: stop}
+	s := &session{events: ch, killFunc: stop}
 	w := &postWriter{ctx: linkCtx, client: l.client, url: base + acpPath, connID: connID, headers: l.cfg.Headers}
 
 	c := &conn{Conn: jsonrpc.New(w), s: s}
@@ -282,7 +282,7 @@ func (l *HTTPLauncher) readInbound(ctx context.Context, base, connID string, c *
 		ready <- err
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		ready <- fmt.Errorf("acp subscribe: %s", resp.Status)
@@ -366,7 +366,7 @@ func (w *postWriter) Write(p []byte) (int, error) {
 
 // readReply reads a POST reply's SSE stream and feeds it to the connection.
 func (w *postWriter) readReply(body io.ReadCloser) {
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	feedSSE(body, w.handle)
 }
 

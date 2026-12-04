@@ -193,8 +193,17 @@ type serverSession struct {
 	// object also reports and does so during a silent tool.
 	finished atomic.Bool
 
-	// base, runID and http address the run for the liveness check that covers
-	// the gap the stream leaves.
+	// ref addresses the run for the liveness check that covers the gap the
+	// stream leaves. It is published once the run starts and read by the probe
+	// on the caller's goroutine, so it is one pointer rather than three fields:
+	// a partially written set would send the probe to the wrong run.
+	ref atomic.Pointer[runRef]
+}
+
+// runRef is where a started run can be asked about: the server, the run id and
+// the client to use. It is built once and never modified, so readers need no
+// lock.
+type runRef struct {
 	base  string
 	runID string
 	http  *http.Client
@@ -219,14 +228,15 @@ func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
 		return false, true
 	}
 
-	if s.base == "" || s.runID == "" {
+	ref := s.ref.Load()
+	if ref == nil {
 		return false, false
 	}
 
 	// The run has not reported completion, so ask the run object whether the
 	// server still holds it. This covers the silence a running tool produces,
 	// where the stream carries nothing at all.
-	active, err := s.runActive(ctx)
+	active, err := s.runActive(ctx, ref)
 	if err != nil {
 		// Not answerable right now; do not turn that into a failure.
 		return false, false
@@ -236,19 +246,19 @@ func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
 }
 
 // runActive asks the server whether the run is still in progress.
-func (s *serverSession) runActive(ctx context.Context) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/api/v1/runs/"+s.runID, nil)
+func (s *serverSession) runActive(ctx context.Context, ref *runRef) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.base+"/api/v1/runs/"+ref.runID, nil)
 	if err != nil {
 		return false, err
 	}
 
 	req.Header.Set(csrfHeader, "1")
 
-	resp, err := s.http.Do(req)
+	resp, err := ref.http.Do(req)
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("codebuddy server: run status: %s", resp.Status)
@@ -299,9 +309,7 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 		return
 	}
 
-	s.base = base
-	s.runID = runID
-	s.http = l.client
+	s.ref.Store(&runRef{base: base, runID: runID, http: l.client})
 
 	s.SetAbort(func() { l.cancelRun(base, runID) })
 
@@ -334,7 +342,7 @@ func (s *serverSession) stream(ctx context.Context, l *Launcher, base, runID str
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
@@ -449,7 +457,7 @@ func ACPBusy(headers http.Header) func(context.Context, string, string) (bool, b
 		if err != nil {
 			return false, false
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 
 		if resp.StatusCode != http.StatusOK {
 			return false, false

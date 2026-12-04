@@ -62,7 +62,3 @@ func descendantPIDs(int) []int { return nil }
 
 // killDescendant always reports false: an unverified pid is never killed.
 func killDescendant(int, string) bool { return false }
-
-// isForeignCLI reports whether binary is another coding-agent CLI, whose
-// processes must not be swept.
-func isForeignCLI(string) bool { return false }
