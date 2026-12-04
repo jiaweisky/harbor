@@ -29,6 +29,9 @@ type Config struct {
 	Auth            agent.Authenticator
 	VersionArgs     []string
 	VersionOverride string
+	// MaxConcurrent caps simultaneous turns. One app-server process serves every
+	// turn, so the runner's process semaphore never applies.
+	MaxConcurrent int
 }
 
 // Launcher drives codex through its app-server.
@@ -36,6 +39,7 @@ type Launcher struct {
 	cfg       Config
 	runner    *agent.Runner
 	lifecycle context.Context
+	turns     *agent.TurnLimiter
 
 	mu   sync.Mutex
 	conn *conn
@@ -52,6 +56,7 @@ func NewServerLauncher(lifecycle context.Context, cfg Config) *Launcher {
 		cfg:       cfg,
 		runner:    agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		lifecycle: lifecycle,
+		turns:     agent.NewTurnLimiter(cfg.MaxConcurrent),
 	}
 }
 
@@ -85,13 +90,21 @@ func (l *Launcher) Probe(ctx context.Context) agent.Info {
 // Start opens (or resumes) a thread and runs one turn. The thread id is
 // reported as the session id so later turns of the same context resume it.
 func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session, error) {
+	if err := l.turns.Acquire(ctx); err != nil {
+		return nil, err
+	}
+
 	c, err := l.ensureServer(ctx)
 	if err != nil {
+		l.turns.Release()
+
 		return nil, err
 	}
 
 	threadID, err := c.thread(ctx, req.SessionID, req.WorkDir)
 	if err != nil {
+		l.turns.Release()
+
 		return nil, err
 	}
 
@@ -106,7 +119,11 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 	}
 
 	c.add(threadID, s)
-	go s.run(ctx, c, req.Prompt)
+	go func() {
+		defer l.turns.Release()
+
+		s.run(ctx, c, req.Prompt)
+	}()
 
 	return s, nil
 }
@@ -374,6 +391,38 @@ type appSession struct {
 }
 
 func (s *appSession) Events() <-chan agent.Event { return s.events }
+
+// Busy reports whether the turn is still progressing. The app-server records
+// each turn's status, and a turn stays "inProgress" for the whole run, including
+// a long shell command that emits no streamed output, so it distinguishes a
+// working turn from a wedged one where the event stream alone cannot.
+func (s *appSession) Busy(ctx context.Context) (bool, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	res, err := s.conn.Conn.Request(ctx, "thread/turns/list", map[string]any{"threadId": s.threadID})
+	if err != nil {
+		return false, false
+	}
+
+	var out struct {
+		Data []struct {
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+
+	if json.Unmarshal(res, &out) != nil {
+		return false, false
+	}
+
+	for _, turn := range out.Data {
+		if turn.Status == "inProgress" {
+			return true, true
+		}
+	}
+
+	return false, true
+}
 
 func (s *appSession) Send(context.Context, agent.Input) error { return agent.ErrUnsupported }
 

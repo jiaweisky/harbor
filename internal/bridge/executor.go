@@ -412,11 +412,45 @@ func (e *CLIExecutor) pump(
 				lastActivity = time.Now()
 			}
 		case <-idleC:
+			// Silence is not proof of a stall: a backend running a long tool
+			// emits nothing between the tool's start and its end. Ask the
+			// backend whether the turn is still progressing before failing a
+			// turn that may be perfectly healthy. Backends that cannot answer
+			// keep the idle policy.
+			if e.stillBusy(sess) {
+				lastActivity = time.Now()
+				idle.Reset(e.idleTimeout)
+
+				continue
+			}
+
 			e.idleTimeoutFail(ec, taskID, sess, sink, emit)
+
 			return
 		}
 	}
 }
+
+// stillBusy asks a session that can report its own activity whether the turn is
+// still progressing. It is false for backends that cannot tell, so the caller
+// falls back to the idle policy.
+func (e *CLIExecutor) stillBusy(sess agent.Session) bool {
+	reporter, ok := sess.(agent.ActivityReporter)
+	if !ok {
+		return false
+	}
+
+	// Bound the probe so a hung status endpoint cannot itself stall the task.
+	ctx, cancel := context.WithTimeout(context.Background(), activityProbeTimeout)
+	defer cancel()
+
+	busy, known := reporter.Busy(ctx)
+
+	return known && busy
+}
+
+// activityProbeTimeout bounds the liveness probe made when the idle timer fires.
+const activityProbeTimeout = 5 * time.Second
 
 // handleEvent processes one session event and reports whether the loop should
 // continue. A false result means the pump may stop (yield stopped, or a
@@ -688,7 +722,12 @@ func (e *CLIExecutor) complete(ec *a2asrv.ExecutorContext, taskID string, emit f
 }
 
 // idleTimeoutFail fails a task whose CLI produced no output within the idle
-// timeout. It stops the process and reports a timeout.
+// timeout. It stops the turn upstream and reports a timeout.
+//
+// Stopping the turn matters as much as reporting it: a server-integrated CLI
+// keeps the turn running after the client stops reading, and a wedged turn
+// blocks every later prompt of the same CLI session. Without the cancel, one
+// idle timeout turned into a context whose every following task timed out too.
 func (e *CLIExecutor) idleTimeoutFail(
 	ec *a2asrv.ExecutorContext, taskID string, sess agent.Session,
 	sink *textSink, emit func(a2a.Event) bool,
@@ -699,6 +738,7 @@ func (e *CLIExecutor) idleTimeoutFail(
 		return // Cancel already ended the task.
 	}
 
+	_ = sess.Cancel()
 	e.fail(ec, taskID, emit, codeTimeout, "task idle timeout")
 }
 

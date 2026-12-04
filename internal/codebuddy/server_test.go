@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,6 +179,82 @@ func TestServerLauncherTurn(t *testing.T) {
 	}
 	if f.reqs[1].Payload.Text != "again" {
 		t.Errorf("second run prompt = %q, want again", f.reqs[1].Payload.Text)
+	}
+}
+
+// TestServerLauncherProbesRunActivity verifies the session reports itself busy
+// while the run is active, which is what keeps the executor from failing a
+// healthy run that emits nothing during a long tool.
+func TestServerLauncherProbesRunActivity(t *testing.T) {
+	var active atomic.Bool
+	active.Store(true)
+
+	release := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/runs", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"runId":"run-7","status":"accepted"}}`))
+	})
+	mux.HandleFunc("/api/v1/runs/run-7", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-CodeBuddy-Request") != "1" {
+			http.Error(w, "missing csrf header", http.StatusBadRequest)
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"runId": "run-7", "active": active.Load()},
+		})
+	})
+	mux.HandleFunc("/api/v1/runs/run-7/stream", func(w http.ResponseWriter, r *http.Request) {
+		// Hold the stream open until the test ends, like a long tool.
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Deferred after srv.Close so it runs first: the blocked stream returns and
+	// the server can shut down.
+	defer close(release)
+
+	ln := codebuddy.NewServerLauncher(context.Background(), codebuddy.Config{
+		Name: "cb", Binary: "codebuddy", BaseURL: srv.URL,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Cancel() }()
+
+	reporter, ok := sess.(agent.ActivityReporter)
+	if !ok {
+		t.Fatal("the codebuddy server session must report its activity")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if busy, known := reporter.Busy(context.Background()); known && busy {
+			break
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if busy, known := reporter.Busy(context.Background()); !known || !busy {
+		t.Fatalf("busy=%v known=%v, want true/true while the run is active", busy, known)
+	}
+
+	active.Store(false)
+
+	if busy, known := reporter.Busy(context.Background()); !known || busy {
+		t.Fatalf("busy=%v known=%v, want false/true once the run is no longer active", busy, known)
 	}
 }
 

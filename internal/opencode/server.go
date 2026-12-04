@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -53,7 +54,7 @@ type Launcher struct {
 	lifecycle context.Context
 	client    *http.Client
 	endpoint  agent.ServerEndpoint
-	turns     chan struct{} // nil when MaxConcurrent <= 0
+	turns     *agent.TurnLimiter // nil when MaxConcurrent <= 0
 }
 
 // NewServerLauncher builds a server launcher. lifecycle bounds a spawned server
@@ -63,17 +64,13 @@ func NewServerLauncher(lifecycle context.Context, cfg Config) *Launcher {
 		lifecycle = context.Background()
 	}
 
-	l := &Launcher{
+	return &Launcher{
 		cfg:       cfg,
 		runner:    agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		lifecycle: lifecycle,
 		client:    &http.Client{},
+		turns:     agent.NewTurnLimiter(cfg.MaxConcurrent),
 	}
-	if cfg.MaxConcurrent > 0 {
-		l.turns = make(chan struct{}, cfg.MaxConcurrent)
-	}
-
-	return l
 }
 
 func (l *Launcher) Name() string { return l.cfg.Name }
@@ -106,13 +103,13 @@ func (l *Launcher) Probe(ctx context.Context) agent.Info {
 // Start runs one prompt against the server. It reuses the request's CLI session
 // when set, otherwise creates a new opencode session and reports its id.
 func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session, error) {
-	if err := l.acquire(ctx); err != nil {
+	if err := l.turns.Acquire(ctx); err != nil {
 		return nil, err
 	}
 
 	base, err := l.endpoint.URLProbed(ctx, l.cfg.BaseURL, l.spawn, l.alive)
 	if err != nil {
-		l.release()
+		l.turns.Release()
 
 		return nil, err
 	}
@@ -120,7 +117,7 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 	runCtx, cancel := context.WithCancel(ctx)
 	s := &serverSession{ServerSession: agent.NewServerSession(8, cancel)}
 	go func() {
-		defer l.release()
+		defer l.turns.Release()
 		s.run(runCtx, l, base, req)
 	}()
 
@@ -128,31 +125,6 @@ func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session
 }
 
 // acquire takes a turn slot, blocking until one is free or ctx ends.
-func (l *Launcher) acquire(ctx context.Context) error {
-	if l.turns == nil {
-		return nil
-	}
-
-	select {
-	case l.turns <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// release frees a turn slot taken by acquire.
-func (l *Launcher) release() {
-	if l.turns == nil {
-		return
-	}
-
-	select {
-	case <-l.turns:
-	default:
-	}
-}
-
 // alive reports whether the server behind base still answers. A spawned server
 // that died or wedged is replaced instead of failing every task until Harbor
 // restarts; a configured BaseURL is never replaced because Harbor does not own
@@ -261,6 +233,49 @@ func (l *Launcher) abort(base, sid string) {
 	_ = l.post(ctx, base+"/session/"+sid+"/abort", map[string]any{}, nil)
 }
 
+// probeRunning reports whether any part of any message of the session is still
+// running. It reads the session's message list, which is the server's own
+// record of what the turn is doing, so it is authoritative where the event
+// stream is silent.
+func probeRunning(ctx context.Context, client *http.Client, url string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false, err
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("opencode server: session messages: %s", resp.Status)
+	}
+
+	var messages []struct {
+		Parts []struct {
+			State struct {
+				Status string `json:"status"`
+			} `json:"state"`
+		} `json:"parts"`
+	}
+
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&messages); err != nil {
+		return false, err
+	}
+
+	for _, m := range messages {
+		for _, p := range m.Parts {
+			if p.State.Status == "running" || p.State.Status == "pending" {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
+}
+
 // absDir returns dir as an absolute path, or "" when it is empty so the server
 // keeps its own default working directory.
 func absDir(dir string) string {
@@ -294,6 +309,31 @@ func (l *Launcher) post(ctx context.Context, url string, body, out any) error {
 // serverSession streams one prompt turn over the HTTP API.
 type serverSession struct {
 	*agent.ServerSession
+
+	// base, dir and sid address this turn for the activity probe. The server
+	// keeps one project instance per directory, so a probe without the
+	// directory would interrogate a different instance.
+	base string
+	dir  string
+	sid  string
+	http *http.Client
+}
+
+// Busy reports whether the turn is still progressing, by asking the server what
+// the session's parts are doing. A long tool emits no events while it runs, so
+// the event stream alone cannot tell a working turn from a wedged one; a part
+// whose state is still running can.
+func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
+	if s.base == "" || s.sid == "" {
+		return false, false
+	}
+
+	running, err := probeRunning(ctx, s.http, s.base+"/session/"+s.sid+"/message"+directoryQuery(s.dir))
+	if err != nil {
+		return false, false
+	}
+
+	return running, true
 }
 
 // run performs the turn: create/reuse a session, stream the reply while the
@@ -319,11 +359,18 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 
 	s.SetAbort(func() { l.abort(base, sid) })
 
+	// Remember what the probes need: the turn is addressed by session id plus
+	// the directory that selects the server's project instance.
+	s.dir = dir
+	s.base = base
+	s.sid = sid
+	s.http = l.client
+
 	// Subscribe before prompting so no deltas are missed.
 	streamCtx, stopStream := context.WithCancel(ctx)
 	defer stopStream()
 	events := make(chan agent.Event, 64)
-	go l.streamEvents(streamCtx, base, sid, s, events)
+	go l.streamEvents(streamCtx, base, dir, sid, s, events)
 
 	type replyResult struct {
 		text string
@@ -366,6 +413,13 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 			s.Emit(agent.Event{Kind: agent.EventDone})
 			return
 		case <-ctx.Done():
+			// The turn is being abandoned (timeout, idle timeout, client
+			// cancel). Canceling the HTTP request only stops Harbor from
+			// reading; the server keeps generating and the session stays busy,
+			// so every later prompt of this session would queue behind it.
+			// Ask the server to stop the turn before leaving.
+			l.abort(base, sid)
+
 			return
 		}
 	}
@@ -389,10 +443,15 @@ func (s *serverSession) drainEvents(events <-chan agent.Event) {
 // streamEvents reads the server's event stream and forwards the events of one
 // session: text and reasoning deltas, plus tool parts as tool calls and
 // results. It closes out when the stream ends or the context is canceled.
-func (l *Launcher) streamEvents(ctx context.Context, base, sid string, s *serverSession, out chan<- agent.Event) {
+func (l *Launcher) streamEvents(
+	ctx context.Context, base, dir, sid string, s *serverSession, out chan<- agent.Event,
+) {
 	defer close(out)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/event", nil)
+	// The directory selects the server's project instance; a subscription
+	// without it lands on a different instance and carries no events for this
+	// session at all.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/event"+directoryQuery(dir), nil)
 	if err != nil {
 		return
 	}
@@ -410,6 +469,12 @@ func (l *Launcher) streamEvents(ctx context.Context, base, sid string, s *server
 
 	toolCalled := map[string]string{}
 	reasoningSeen := map[string]string{}
+
+	// A delta names its part but not that part's type, and the field is "text"
+	// for both the reply and the model's reasoning. The type comes from the
+	// part's own message.part.updated event, so remember it: without this every
+	// reasoning token would be delivered as reply text.
+	partType := map[string]string{}
 	_ = agent.ReadSSE(resp.Body, func(_, data string) bool {
 		var ev sseEvent
 		if json.Unmarshal([]byte(data), &ev) != nil {
@@ -421,16 +486,12 @@ func (l *Launcher) streamEvents(ctx context.Context, base, sid string, s *server
 		}
 
 		if ev.Type == "message.part.delta" {
-			var kind agent.EventKind
-
-			switch ev.Properties.Field {
-			case "text":
-				kind = agent.EventTextDelta
-			case "reasoning":
+			kind := agent.EventTextDelta
+			if partType[ev.Properties.PartID] == "reasoning" {
 				kind = agent.EventThinking
 			}
 
-			if kind == 0 || ev.Properties.Delta == "" {
+			if ev.Properties.Delta == "" {
 				return true
 			}
 
@@ -451,8 +512,12 @@ func (l *Launcher) streamEvents(ctx context.Context, base, sid string, s *server
 			return true
 		}
 
-		// Reasoning parts arrive as whole-part updates (no deltas), so forward
-		// each changed text as a thinking event.
+		if part.ID != "" && part.Type != "" {
+			partType[part.ID] = part.Type
+		}
+
+		// A reasoning part may also arrive whole, without deltas; forward each
+		// changed text so the thought is not lost when only updates are sent.
 		if part.Type == "reasoning" && part.Text != "" && reasoningSeen[part.ID] != part.Text {
 			reasoningSeen[part.ID] = part.Text
 			return s.emitTo(ctx, out, agent.Event{Kind: agent.EventThinking, Text: part.Text})
@@ -537,6 +602,7 @@ type sseEvent struct {
 	Type       string `json:"type"`
 	Properties struct {
 		SessionID string          `json:"sessionID"`
+		PartID    string          `json:"partID"`
 		Field     string          `json:"field"`
 		Delta     string          `json:"delta"`
 		Part      json.RawMessage `json:"part"`

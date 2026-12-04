@@ -190,6 +190,70 @@ type Session interface {
 	Canceled() bool
 }
 
+// TurnLimiter caps simultaneous turns for a backend that keeps one long-lived
+// process. The runner's process semaphore bounds processes, which is the right
+// unit for modes that spawn one per task; a server-backed CLI runs every turn in
+// the one process, so the configured limit has to be applied per turn instead.
+// A nil *TurnLimiter admits every turn.
+type TurnLimiter struct {
+	slots chan struct{}
+}
+
+// NewTurnLimiter returns a limiter admitting at most n simultaneous turns. n <= 0
+// admits every turn.
+func NewTurnLimiter(n int) *TurnLimiter {
+	if n <= 0 {
+		return nil
+	}
+
+	return &TurnLimiter{slots: make(chan struct{}, n)}
+}
+
+// Acquire takes a slot, blocking until one is free or ctx ends.
+func (l *TurnLimiter) Acquire(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+
+	select {
+	case l.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Release frees a slot taken by Acquire.
+func (l *TurnLimiter) Release() {
+	if l == nil {
+		return
+	}
+
+	select {
+	case <-l.slots:
+	default:
+	}
+}
+
+// ActivityReporter is implemented by sessions whose backend can say, on demand,
+// whether the turn is still progressing.
+//
+// The event stream alone cannot answer that for every backend. A server-backed
+// CLI that runs a long tool emits nothing between the tool's start and its end,
+// which is indistinguishable from a wedged turn: the client sees silence either
+// way. Such a backend exposes a status API (a run or session object) that does
+// distinguish the two, and only the backend knows its own shape.
+//
+// The executor asks this before failing a turn for idleness. Reporting
+// known=false means the backend cannot tell, and the executor falls back to its
+// own idle policy.
+type ActivityReporter interface {
+	// Busy reports whether the turn is still progressing. known is false when
+	// the backend has no way to tell (or could not be asked in time); busy is
+	// then meaningless.
+	Busy(ctx context.Context) (busy bool, known bool)
+}
+
 // Input is an out-of-band answer to a session (permission / clarification).
 type Input struct {
 	Kind    string         // interaction kind (e.g. "permission", "question")

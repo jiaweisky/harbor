@@ -73,6 +73,43 @@ func TestServerEndpointNeverRespawnsConfigured(t *testing.T) {
 	}
 }
 
+// TestTurnLimiterCapsConcurrency verifies the shared limiter admits at most n
+// turns and that a nil limiter admits everything.
+func TestTurnLimiterCapsConcurrency(t *testing.T) {
+	lim := NewTurnLimiter(2)
+	ctx := context.Background()
+
+	for i := 0; i < 2; i++ {
+		if err := lim.Acquire(ctx); err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+	}
+
+	// The third must block until ctx ends, since both slots are taken.
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+
+	if err := lim.Acquire(short); err == nil {
+		t.Fatal("acquire beyond the limit must block until the context ends")
+	}
+
+	lim.Release()
+	if err := lim.Acquire(ctx); err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+}
+
+// TestTurnLimiterNilAdmitsAll verifies an unset limit never blocks.
+func TestTurnLimiterNilAdmitsAll(t *testing.T) {
+	var lim *TurnLimiter
+
+	if err := lim.Acquire(context.Background()); err != nil {
+		t.Fatalf("nil limiter must admit: %v", err)
+	}
+
+	lim.Release() // must not panic
+}
+
 // TestSpawnServerReadsStderrEndpoint verifies a server that prints its listening
 // address to stderr (e.g. codebuddy's streamable-http endpoint) is discovered.
 func TestSpawnServerReadsStderrEndpoint(t *testing.T) {

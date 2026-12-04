@@ -41,6 +41,9 @@ type Config struct {
 	Auth            agent.Authenticator
 	VersionArgs     []string
 	VersionOverride string
+	// MaxConcurrent caps simultaneous turns. A server-backed CLI runs every turn
+	// in one process, so the runner's process semaphore never applies.
+	MaxConcurrent int
 }
 
 // Launcher drives codebuddy through its HTTP server.
@@ -50,6 +53,7 @@ type Launcher struct {
 	lifecycle context.Context
 	client    *http.Client
 	endpoint  agent.ServerEndpoint
+	turns     *agent.TurnLimiter
 }
 
 // NewServerLauncher builds a server launcher. lifecycle bounds a spawned server
@@ -64,6 +68,7 @@ func NewServerLauncher(lifecycle context.Context, cfg Config) *Launcher {
 		runner:    agent.NewRunner(1, cfg.InheritEnv, cfg.CLIHome, cfg.Container, cfg.Runtime),
 		lifecycle: lifecycle,
 		client:    &http.Client{},
+		turns:     agent.NewTurnLimiter(cfg.MaxConcurrent),
 	}
 }
 
@@ -99,14 +104,24 @@ func (l *Launcher) Probe(ctx context.Context) agent.Info {
 // the run's conversation id, so later turns of the same A2A context continue the
 // same codebuddy conversation.
 func (l *Launcher) Start(ctx context.Context, req *agent.Request) (agent.Session, error) {
+	if err := l.turns.Acquire(ctx); err != nil {
+		return nil, err
+	}
+
 	base, err := l.endpoint.URL(ctx, l.cfg.BaseURL, l.spawn)
 	if err != nil {
+		l.turns.Release()
+
 		return nil, err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s := &serverSession{ServerSession: agent.NewServerSession(8, cancel)}
-	go s.run(runCtx, l, base, req)
+	go func() {
+		defer l.turns.Release()
+
+		s.run(runCtx, l, base, req)
+	}()
 
 	return s, nil
 }
@@ -172,6 +187,50 @@ type serverSession struct {
 	*agent.ServerSession
 
 	streamed atomic.Bool // streaming chunks were seen; the final full text is skipped
+
+	// base, runID and http address this run for the activity probe.
+	base  string
+	runID string
+	http  *http.Client
+}
+
+// Busy reports whether the run is still progressing. The runs API exposes an
+// `active` flag that stays true for the whole run, including a long tool that
+// emits nothing on the event stream, so it distinguishes a working run from a
+// wedged one where the stream alone cannot.
+func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
+	if s.base == "" || s.runID == "" {
+		return false, false
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/api/v1/runs/"+s.runID, nil)
+	if err != nil {
+		return false, false
+	}
+
+	req.Header.Set(csrfHeader, "1")
+
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return false, false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return false, false
+	}
+
+	var out struct {
+		Data struct {
+			Active bool `json:"active"`
+		} `json:"data"`
+	}
+
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil {
+		return false, false
+	}
+
+	return out.Data.Active, true
 }
 
 // messageEvent is the payload of a `message` server-sent event. A streaming
@@ -205,6 +264,10 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 		s.EmitError(ctx, err)
 		return
 	}
+
+	s.base = base
+	s.runID = runID
+	s.http = l.client
 
 	s.SetAbort(func() { l.cancelRun(base, runID) })
 

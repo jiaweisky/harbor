@@ -44,6 +44,41 @@ func TestAppServerForwardsItems(t *testing.T) {
 	}
 }
 
+// TestAppServerReportsTurnActivity verifies the session reports itself busy while
+// the server says the turn is in progress, which is what keeps the executor from
+// failing a healthy turn that emits nothing during a long tool.
+func TestAppServerReportsTurnActivity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ln := codex.NewServerLauncher(ctx, codex.Config{
+		Name: "cx", Binary: writeFake(t), Auth: cli.Unverified(),
+		Env: []string{"FAKE_ITEMS=1", "FAKE_TURN_STATUS=inProgress"},
+	})
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Cancel() }()
+
+	reporter, ok := sess.(agent.ActivityReporter)
+	if !ok {
+		t.Fatal("the codex app session must report its activity")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if busy, known := reporter.Busy(context.Background()); known && busy {
+			return
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	busy, known := reporter.Busy(context.Background())
+	t.Fatalf("busy=%v known=%v, want true/true while the turn is in progress", busy, known)
+}
+
 func TestAppServerTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

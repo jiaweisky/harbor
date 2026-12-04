@@ -409,6 +409,15 @@ func codexAppServerMain() {
 			respond(line, `{"userAgent":"fake"}`)
 		case "thread/start":
 			respond(line, `{"thread":{"id":"th_1"}}`)
+		case "thread/turns/list":
+			// FAKE_TURN_STATUS lets a test assert on turn liveness: the default
+			// matches a finished turn, and "inProgress" mimics a long tool when
+			// the event stream is silent.
+			status := os.Getenv("FAKE_TURN_STATUS")
+			if status == "" {
+				status = "completed"
+			}
+			respond(line, `{"data":[{"id":"tu_1","status":"`+status+`"}]}`)
 		case "turn/start":
 			respond(line, `{"turn":{"id":"tu_1"}}`)
 			if os.Getenv("FAKE_ITEMS") == "1" {

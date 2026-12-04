@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +73,157 @@ func TestWatchExecutionIgnoresNormalReturn(t *testing.T) {
 	case <-sess.canceled:
 		t.Fatal("CLI must not be stopped when the request returns normally")
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// busySession is a fakeSession that also reports its own activity, like a
+// server-backed session probing its backend.
+type busySession struct {
+	*fakeSession
+	busy  atomic.Bool
+	known bool
+}
+
+func (s *busySession) Busy(context.Context) (bool, bool) { return s.busy.Load(), s.known }
+
+// TestPumpKeepsHealthyTurnAliveOnIdle verifies a turn that emits nothing but
+// reports itself busy is not failed: a long tool is silent on the stream yet very
+// much running, and failing it discarded healthy work.
+func TestPumpKeepsHealthyTurnAliveOnIdle(t *testing.T) {
+	live := agent.NewLiveSessions()
+	e := &CLIExecutor{idleTimeout: 40 * time.Millisecond, live: live, metrics: &agentMetrics{}}
+	st := &taskState{ctx: context.Background()}
+
+	base := newFakeSession()
+	base.events = make(chan agent.Event, 4)
+
+	sess := &busySession{fakeSession: base, known: true}
+	sess.busy.Store(true)
+
+	live.Put("t1", sess)
+
+	ec := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}
+
+	var mu sync.Mutex
+	var states []a2a.TaskState
+	yield := func(ev a2a.Event, _ error) bool {
+		if su, ok := ev.(*a2a.TaskStatusUpdateEvent); ok {
+			mu.Lock()
+			states = append(states, su.Status.State)
+			mu.Unlock()
+		}
+
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() { e.pump(st, ec, "t1", sess, yield); close(done) }()
+
+	// Three idle periods pass; the probe keeps resetting the timer.
+	time.Sleep(150 * time.Millisecond)
+	close(base.events)
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	for _, state := range states {
+		if state == a2a.TaskStateFailed {
+			t.Fatalf("a busy turn must not be failed for idleness; states = %v", states)
+		}
+	}
+
+	if base.Canceled() {
+		t.Fatal("a busy turn must not be canceled")
+	}
+}
+
+// TestPumpFailsIdleTurnWhenBackendNotBusy verifies the probe is a veto, not an
+// exemption: a silent turn the backend says is not progressing still fails.
+func TestPumpFailsIdleTurnWhenBackendNotBusy(t *testing.T) {
+	live := agent.NewLiveSessions()
+	e := &CLIExecutor{idleTimeout: 40 * time.Millisecond, live: live, metrics: &agentMetrics{}}
+	st := &taskState{ctx: context.Background()}
+
+	base := newFakeSession()
+	base.events = make(chan agent.Event, 1)
+
+	sess := &busySession{fakeSession: base, known: true}
+	sess.busy.Store(false)
+
+	live.Put("t1", sess)
+
+	ec := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}
+
+	var mu sync.Mutex
+	var failed bool
+	yield := func(ev a2a.Event, _ error) bool {
+		if su, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && su.Status.State == a2a.TaskStateFailed {
+			mu.Lock()
+			failed = true
+			mu.Unlock()
+		}
+
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() { e.pump(st, ec, "t1", sess, yield); close(done) }()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("an idle turn the backend reports as not progressing must fail")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !failed {
+		t.Fatal("expected a failed state for an idle turn")
+	}
+}
+
+// TestPumpFailsIdleTurnWithoutProbe verifies backends that cannot report activity
+// keep the plain idle policy.
+func TestPumpFailsIdleTurnWithoutProbe(t *testing.T) {
+	live := agent.NewLiveSessions()
+	e := &CLIExecutor{idleTimeout: 40 * time.Millisecond, live: live, metrics: &agentMetrics{}}
+	st := &taskState{ctx: context.Background()}
+
+	sess := newFakeSession()
+	sess.events = make(chan agent.Event, 1)
+
+	live.Put("t1", sess)
+
+	ec := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}
+
+	var mu sync.Mutex
+	var failed bool
+	yield := func(ev a2a.Event, _ error) bool {
+		if su, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && su.Status.State == a2a.TaskStateFailed {
+			mu.Lock()
+			failed = true
+			mu.Unlock()
+		}
+
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() { e.pump(st, ec, "t1", sess, yield); close(done) }()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a silent turn with no activity probe must fail on idle")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !failed {
+		t.Fatal("expected a failed state when no probe is available")
 	}
 }
 
