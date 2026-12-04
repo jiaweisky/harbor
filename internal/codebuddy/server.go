@@ -580,23 +580,24 @@ func (s *serverSession) handleEvent(event, data string) (sawText, done bool, err
 			s.finished.Store(true)
 		}
 
-		// Streaming chunks carry the reply incrementally; once they were seen,
-		// the final full text would duplicate them and is skipped.
+		// Streaming chunks carry the reply incrementally. The current server
+		// never produces them (its outbound converter tests for a delta shape its
+		// SDK does not emit), so in practice a reply arrives as one completed
+		// message; the chunk path is kept because a later codebuddy may fix that
+		// converter, and both shapes must then work.
 		if m.Content.Chunk != "" {
 			s.streamed.Store(true)
 			s.Emit(agent.Event{Kind: agent.EventTextDelta, Text: m.Content.Chunk})
-			return true, false, nil
 		}
 
-		if s.streamed.Load() || m.Content.Markdown == "" {
-			return s.streamed.Load(), false, nil
+		// The completed message carries the full text and the run's tool calls.
+		// The full text is skipped when chunks already delivered it, but the tool
+		// calls are forwarded either way: a streamed reply must still report what
+		// the agent did. Returning early on a chunk used to drop them.
+		if !s.streamed.Load() && m.Content.Markdown != "" {
+			s.Emit(agent.Event{Kind: agent.EventTextDelta, Text: m.Content.Markdown})
 		}
 
-		s.Emit(agent.Event{Kind: agent.EventTextDelta, Text: m.Content.Markdown})
-
-		// The completed message summarizes the run's tool calls; forward each
-		// entry verbatim so the client sees what the agent did even though this
-		// API streams no per-tool events.
 		for _, tc := range m.Agent.ToolCalls {
 			name, _ := tc["name"].(string)
 			if name == "" {
@@ -610,7 +611,7 @@ func (s *serverSession) handleEvent(event, data string) (sawText, done bool, err
 			s.Emit(agent.Event{Kind: agent.EventToolCall, Tool: name, ToolInput: tc})
 		}
 
-		return true, false, nil
+		return s.streamed.Load() || m.Content.Markdown != "", false, nil
 	}
 
 	return false, false, nil
