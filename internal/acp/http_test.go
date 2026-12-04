@@ -132,7 +132,8 @@ func TestHTTPLauncherProbesTurnActivity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Without a probe the transport must not claim to know.
+	// A pending session/prompt is the turn still running: ACP answers that
+	// request only when the turn ends, so no status API is needed to know.
 	plain := acp.NewHTTPLauncher(acp.HTTPConfig{Name: "fake", BaseURL: srv.URL})
 
 	sess, err := plain.Start(ctx, &agent.Request{Prompt: "hi"})
@@ -140,8 +141,8 @@ func TestHTTPLauncherProbesTurnActivity(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	if _, known := sess.(agent.ActivityReporter).Busy(ctx); known {
-		t.Fatal("a transport without a status API must report known=false")
+	if busy, known := sess.(agent.ActivityReporter).Busy(ctx); !known || !busy {
+		t.Fatalf("busy=%v known=%v, want true/true while session/prompt is outstanding", busy, known)
 	}
 
 	_ = sess.Cancel()
@@ -162,6 +163,17 @@ func TestHTTPLauncherProbesTurnActivity(t *testing.T) {
 	sess2, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+
+	// While the prompt is outstanding the built-in signal answers, so the
+	// transport's own probe is not consulted.
+	if busy, known := sess2.(agent.ActivityReporter).Busy(ctx); !known || !busy {
+		t.Fatalf("busy=%v known=%v, want true/true while session/prompt is outstanding", busy, known)
+	}
+
+	// Drain the turn to completion; the prompt then stops being outstanding and
+	// the transport's probe is what answers.
+	for range sess2.Events() {
 	}
 
 	busy, known := sess2.(agent.ActivityReporter).Busy(ctx)

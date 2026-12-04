@@ -188,23 +188,83 @@ type serverSession struct {
 
 	streamed atomic.Bool // streaming chunks were seen; the final full text is skipped
 
-	// busy is the run's state as the stream reported it: the first message is
-	// “accepted”, then “streaming” per model delta, and the run ends with
-	// “completed”, “error” or the stream closing.
-	busy atomic.Bool
+	// finished records that the stream reported the run over. It is the only
+	// stream status worth keeping: the rest say the run is going, which the run
+	// object also reports and does so during a silent tool.
+	finished atomic.Bool
+
+	// base, runID and http address the run for the liveness check that covers
+	// the gap the stream leaves.
+	base  string
+	runID string
+	http  *http.Client
 }
 
-// Busy reports whether the run is still progressing, from the status the stream
-// last reported.
+// Busy reports whether the run is still progressing.
 //
-// The runs API publishes four statuses — accepted, streaming, completed, error —
-// and no event while a tool runs, because a status is produced from model output
-// and a tool produces none. That is a limit of this API, not of the reading: a run
-// in a long tool is silent exactly like a run that died, so this probe can only
-// report the last state the server asserted, and the run's own total timeout is
-// what bounds it.
-func (s *serverSession) Busy(context.Context) (bool, bool) {
-	return s.busy.Load(), true
+// The runs stream answers that for every state except one: while a tool runs it
+// publishes nothing, because a status is produced from model output and a tool
+// produces none. Silence there is ambiguous — a long tool and a run whose process
+// died look identical — so the stream alone cannot decide it.
+//
+// The server does keep the answer elsewhere. A run stays in its task stream map
+// for its whole life and is removed only in the finally that also emits the
+// completion, so the run object reports whether it is still active without any
+// judgement from Harbor. Reading that is not a guess at the state: it is the
+// server stating it.
+func (s *serverSession) Busy(ctx context.Context) (bool, bool) {
+	// The stream reported the run finished: that is the server's own conclusion
+	// and nothing needs confirming.
+	if s.finished.Load() {
+		return false, true
+	}
+
+	if s.base == "" || s.runID == "" {
+		return false, false
+	}
+
+	// The run has not reported completion, so ask the run object whether the
+	// server still holds it. This covers the silence a running tool produces,
+	// where the stream carries nothing at all.
+	active, err := s.runActive(ctx)
+	if err != nil {
+		// Not answerable right now; do not turn that into a failure.
+		return false, false
+	}
+
+	return active, true
+}
+
+// runActive asks the server whether the run is still in progress.
+func (s *serverSession) runActive(ctx context.Context) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/api/v1/runs/"+s.runID, nil)
+	if err != nil {
+		return false, err
+	}
+
+	req.Header.Set(csrfHeader, "1")
+
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("codebuddy server: run status: %s", resp.Status)
+	}
+
+	var out struct {
+		Data struct {
+			Active bool `json:"active"`
+		} `json:"data"`
+	}
+
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil {
+		return false, fmt.Errorf("codebuddy server: run status: malformed response")
+	}
+
+	return out.Data.Active, nil
 }
 
 // messageEvent is the payload of a `message` server-sent event. A streaming
@@ -239,8 +299,9 @@ func (s *serverSession) run(ctx context.Context, l *Launcher, base string, req *
 		return
 	}
 
-	// The run is in progress until the stream reports otherwise.
-	s.busy.Store(true)
+	s.base = base
+	s.runID = runID
+	s.http = l.client
 
 	s.SetAbort(func() { l.cancelRun(base, runID) })
 
@@ -322,9 +383,9 @@ func (s *serverSession) handleEvent(event, data string) (sawText, done bool, err
 			return false, false, errors.New("codebuddy server: run failed")
 		}
 
-		// Every status the stream carries moves the run along; record it so the
-		// activity probe repeats what the server said rather than sampling.
-		s.busy.Store(m.Status != "completed")
+		if m.Status == "completed" {
+			s.finished.Store(true)
+		}
 
 		// Streaming chunks carry the reply incrementally; once they were seen,
 		// the final full text would duplicate them and is skipped.

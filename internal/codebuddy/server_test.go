@@ -193,6 +193,13 @@ func TestServerLauncherReportsActivityFromStream(t *testing.T) {
 	mux.HandleFunc("/api/v1/runs", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{"runId":"run-7","status":"accepted"}}`))
 	})
+	// The run object answers for the whole run, which is what covers the silence
+	// a running tool produces.
+	mux.HandleFunc("/api/v1/runs/run-7", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"runId": "run-7", "active": true},
+		})
+	})
 	mux.HandleFunc("/api/v1/runs/run-7/stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "text/event-stream")
 
@@ -327,6 +334,86 @@ func TestACPBusyProbesServerStatus(t *testing.T) {
 
 	if got, known := probe(ctx, srv.URL, "ses_a"); !known || got {
 		t.Fatalf("busy=%v known=%v, want false/true once the server is idle", got, known)
+	}
+}
+
+// TestServerLauncherFallsBackToRunObject verifies the run object answers while
+// the stream is silent. The runs stream publishes nothing during a tool, so a long
+// tool and a dead run look identical there; the run object stays in the server's
+// task map for the whole run and is removed only when the run ends, which makes it
+// the server's own statement that the run is still going.
+func TestServerLauncherFallsBackToRunObject(t *testing.T) {
+	var active atomic.Bool
+	active.Store(true)
+
+	release := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/runs", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"runId":"run-9","status":"accepted"}}`))
+	})
+	mux.HandleFunc("/api/v1/runs/run-9", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-CodeBuddy-Request") != "1" {
+			http.Error(w, "missing csrf header", http.StatusBadRequest)
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"runId": "run-9", "active": active.Load()},
+		})
+	})
+	mux.HandleFunc("/api/v1/runs/run-9/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+
+		// One chunk, then silence: the tool is running and emits nothing.
+		_, _ = io.WriteString(w, "event: message\ndata: {\"status\":\"streaming\",\"content\":{\"chunk\":\"hi\"}}\n\n")
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+
+	ln := codebuddy.NewServerLauncher(context.Background(), codebuddy.Config{
+		Name: "cb", Binary: "codebuddy", BaseURL: srv.URL,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Cancel() }()
+
+	reporter := sess.(agent.ActivityReporter)
+
+	// Wait for the streamed chunk to be consumed, then let the stream go quiet.
+	time.Sleep(50 * time.Millisecond)
+
+	// The stream is silent now. The run object says the run is active, so the
+	// turn must be reported busy rather than failed.
+	if busy, known := reporter.Busy(context.Background()); !known || !busy {
+		t.Fatalf("busy=%v known=%v, want true/true while the run object says active", busy, known)
+	}
+
+	// Once the server drops the run, the same probe reports it finished.
+	active.Store(false)
+
+	if busy, known := reporter.Busy(context.Background()); !known || busy {
+		t.Fatalf("busy=%v known=%v, want false/true once the run object reports inactive", busy, known)
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jiaweisky/harbor/internal/agent"
 	"github.com/jiaweisky/harbor/internal/jsonrpc"
@@ -224,13 +225,36 @@ type session struct {
 	// ACP-over-HTTP servers expose a status API; the stdio transport has no
 	// out-of-band channel to ask, so its probe is nil.
 	busy func(ctx context.Context) (bool, bool)
+
+	// prompting is true from the moment session/prompt is sent until its
+	// response arrives. ACP answers that request only when the turn ends, so a
+	// pending prompt *is* the turn still running: no sampling and no threshold
+	// is involved, and it covers a long tool, which sends no notifications while
+	// it runs.
+	prompting atomic.Bool
 }
 
 func (s *session) Events() <-chan agent.Event { return s.events }
 
-// Busy reports whether the turn is still progressing, when the transport can
-// ask. It answers known=false for transports without a status API.
+// Busy reports whether the turn is still progressing.
+//
+// A pending session/prompt answers it directly: ACP replies to that request only
+// when the turn ends, so while the request is outstanding the turn is running,
+// whether it is streaming, silent in a tool, or waiting for a permission answer.
+// That is the protocol's own statement, not an inference from silence.
+//
+// A transport that can also query its server may refine the answer; the built-in
+// signal wins while it says the turn is running, because a pending request is
+// stronger evidence than any sampled object.
 func (s *session) Busy(ctx context.Context) (bool, bool) {
+	if s.prompting.Load() {
+		return true, true
+	}
+
+	// No prompt outstanding means the turn is over, and the event stream will
+	// close on its own. That is not an idle *stall*, so it is reported as
+	// unknown rather than idle: claiming idle here would fail a turn that is
+	// merely finishing.
 	s.mu.Lock()
 	busy := s.busy
 	s.mu.Unlock()
@@ -305,8 +329,12 @@ func (s *session) startPrompt(ctx context.Context, sessionID, prompt string) {
 	s.cancelPrompt = cancel
 	s.mu.Unlock()
 
+	// The turn is running until the prompt request is answered.
+	s.prompting.Store(true)
+
 	go func() {
 		defer cancel()
+		defer s.prompting.Store(false)
 
 		res, err := s.conn.Conn.Request(promptCtx, "session/prompt", params)
 		if err != nil {
