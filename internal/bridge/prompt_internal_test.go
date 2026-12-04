@@ -118,4 +118,3 @@ func TestPromptURLBypassesCapabilityChecks(t *testing.T) {
 		t.Fatalf("URL missing from blocks: %v", in.Blocks)
 	}
 }
-

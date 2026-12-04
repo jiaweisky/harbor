@@ -23,7 +23,7 @@ func TestAppServerForwardsItems(t *testing.T) {
 
 	ln := codex.NewServerLauncher(ctx, codex.Config{
 		Name: "cx", Binary: writeFake(t), Auth: cli.Unverified(),
-		Env:  []string{"FAKE_ITEMS=1"},
+		Env: []string{"FAKE_ITEMS=1"},
 	})
 	sess, err := ln.Start(ctx, &agent.Request{Prompt: "hi"})
 	if err != nil {

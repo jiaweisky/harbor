@@ -112,12 +112,12 @@ func TestSessionUpdateCarriesEditContentAndPlan(t *testing.T) {
 
 	c.Handle(updateRecord(map[string]any{
 		"sessionUpdate": "tool_call", "title": "edit", "kind": "edit",
-		"content": []map[string]any{{"type": "text", "text": "--- a\n+++ b"}},
+		"content":  []map[string]any{{"type": "text", "text": "--- a\n+++ b"}},
 		"rawInput": map[string]any{"path": "main.go"},
 	}))
 	c.Handle(updateRecord(map[string]any{
 		"sessionUpdate": "tool_call_update", "status": "completed", "toolCallId": "t1",
-		"content": []map[string]any{{"type": "text", "text": "applied"}},
+		"content":  []map[string]any{{"type": "text", "text": "applied"}},
 		"rawInput": map[string]any{"toolCallId": "t1"},
 	}))
 	c.Handle(updateRecord(map[string]any{

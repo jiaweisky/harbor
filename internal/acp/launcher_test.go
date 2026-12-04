@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/jiaweisky/harbor/internal/acp"
-	"github.com/jiaweisky/harbor/internal/fakeclitest"
 	"github.com/jiaweisky/harbor/internal/agent"
+	"github.com/jiaweisky/harbor/internal/fakeclitest"
 )
 
 func fakeACP(t *testing.T) string {
