@@ -21,7 +21,10 @@ func TestServerModeRejectsOtherBinary(t *testing.T) {
 	}
 }
 
-func TestNewServerCodebuddy(t *testing.T) {
+// TestNewServerCodebuddyDefaultsToACP verifies a codebuddy server agent without
+// an explicit server_protocol gets ACP over HTTP, which streams tokens, rather
+// than the runs API, which delivers one completed message per turn.
+func TestNewServerCodebuddyDefaultsToACP(t *testing.T) {
 	ln, err := newAdapter(config.AgentConfig{
 		ID: "cb", Binary: "codebuddy", Integration: core.IntegrationServer,
 		ServerURL: "http://127.0.0.1:1",
@@ -29,8 +32,24 @@ func TestNewServerCodebuddy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if got := ln.Capabilities().Streaming; got != agent.StreamToken {
+		t.Fatalf("expected token streaming from the default protocol, got %v", got)
+	}
+}
+
+// TestNewServerCodebuddyHonoursExplicitProtocol verifies an explicit
+// server_protocol still wins: choosing the runs API must not be overridden.
+func TestNewServerCodebuddyHonoursExplicitProtocol(t *testing.T) {
+	ln, err := newAdapter(config.AgentConfig{
+		ID: "cb", Binary: "codebuddy", Integration: core.IntegrationServer,
+		ServerProtocol: core.ServerProtocolHTTP,
+		ServerURL:      "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if got := ln.Capabilities().Streaming; got != agent.StreamTurn {
-		t.Fatalf("expected turn streaming, got %v", got)
+		t.Fatalf("explicit http must keep turn streaming, got %v", got)
 	}
 }
 

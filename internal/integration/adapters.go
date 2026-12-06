@@ -53,6 +53,23 @@ func buildOpencode(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error) 
 	}
 }
 
+// defaultCodebuddyProtocol is the server_protocol used when an agent names none.
+//
+// It is ACP over HTTP rather than the runs API. Both drive the same codebuddy
+// server, but the runs API delivers a reply as one completed message: its only
+// incremental status is a chunk, emitted solely for a model delta shaped
+// {type:"text_delta"}, while codebuddy's SDK reports text as output_text_delta,
+// so that branch never runs. The ACP endpoint streams every token. ACP also
+// reports tool calls and permission requests as they happen instead of
+// summarizing them at the end, which is what a client needs to show progress.
+func codebuddyServerProtocol(ac core.AgentSpec) core.ServerProtocol {
+	if ac.ServerProtocol == "" {
+		return core.ServerProtocolACP
+	}
+
+	return ac.ServerProtocol
+}
+
 // buildCodebuddy builds the dedicated launchers for the codebuddy CLI: ACP over
 // stdio, the HTTP API server, and ACP over HTTP (--serve or the standalone
 // streamable-http transport).
@@ -66,12 +83,13 @@ func buildCodebuddy(ac core.AgentSpec, opts cli.Options) (agent.Launcher, error)
 			VersionArgs: profileVersionArgs(ac), VersionOverride: ac.CLIVersion,
 		}), nil
 	case core.IntegrationServer:
-		if ac.ServerProtocol == core.ServerProtocolACP ||
-			ac.ServerProtocol == core.ServerProtocolACPStreamableHTTP {
+		protocol := codebuddyServerProtocol(ac)
+		if protocol == core.ServerProtocolACP ||
+			protocol == core.ServerProtocolACPStreamableHTTP {
 			// Both protocols expose the same ACP-over-HTTP endpoint; they differ
 			// only in how the server is started.
 			args := []string{"--serve", "--host", "127.0.0.1", "--auth", "none"}
-			if ac.ServerProtocol == core.ServerProtocolACPStreamableHTTP {
+			if protocol == core.ServerProtocolACPStreamableHTTP {
 				args = []string{"--acp", "--acp-transport", "streamable-http"}
 			}
 
